@@ -1,0 +1,18 @@
+/// Every event carries the agent and task it belongs to, even though v1 has a single agent,
+/// so that memory, journal and frontends never need a schema change for multi-agent runs.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AgentEvent {
+    pub agent_id: String,
+    pub task_id: String,
+    pub kind: EventKind,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum EventKind {
+    AssistantDelta(String),
+    AssistantMessage(String),
+    ToolCall { call_id: String, name: String, arguments: String },
+    ToolResult { call_id: String, name: String, output: String, is_error: bool },
+    ContextStats { used_tokens: u64 },
+    Finished { steps: usize },
+}

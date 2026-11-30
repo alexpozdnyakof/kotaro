@@ -53,6 +53,26 @@ impl Scope {
         }
     }
 
+    /// Like [`check_host`](Self::check_host) but without the loopback exemption: a host or IP
+    /// is in scope only if the scope names it. Used where "this machine" is not the target,
+    /// such as the egress proxy.
+    pub fn check_host_explicit(&self, host: &str) -> Verdict {
+        let host = host.trim().trim_end_matches('.').to_ascii_lowercase();
+        if self.exclude.iter().any(|p| self.matches(p, &host)) {
+            return Verdict::OutOfScope;
+        }
+        let allowed = self
+            .domains
+            .iter()
+            .chain(&self.ips)
+            .any(|p| self.matches(p, &host));
+        if allowed {
+            Verdict::InScope
+        } else {
+            Verdict::OutOfScope
+        }
+    }
+
     pub fn check_address(&self, address: &str) -> Verdict {
         let a = address.trim();
         let hit = |list: &[String]| list.iter().any(|x| x.trim().eq_ignore_ascii_case(a));
@@ -201,6 +221,20 @@ mod tests {
         assert_eq!(s.check_host("localhost"), Verdict::InScope);
         assert_eq!(s.check_host("127.0.0.1"), Verdict::InScope);
         assert_eq!(s.check_host("8.8.8.8"), Verdict::OutOfScope);
+    }
+
+    #[test]
+    fn explicit_check_has_no_loopback_exemption() {
+        let s = scope();
+        assert_eq!(s.check_host_explicit("127.0.0.1"), Verdict::OutOfScope);
+        assert_eq!(s.check_host_explicit("localhost"), Verdict::OutOfScope);
+        assert_eq!(s.check_host_explicit("10.1.2.3"), Verdict::InScope);
+        assert_eq!(s.check_host_explicit("example.com"), Verdict::InScope);
+        assert_eq!(
+            s.check_host_explicit("10.1.9.9"),
+            Verdict::OutOfScope,
+            "exclude still wins"
+        );
     }
 
     #[test]

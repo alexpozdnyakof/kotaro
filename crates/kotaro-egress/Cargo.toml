@@ -1,0 +1,18 @@
+[package]
+name = "kotaro-egress"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "kotaro-egress"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+kotaro-security.workspace = true
+tokio = { workspace = true, features = ["net", "io-util", "time", "rt-multi-thread", "macros", "signal"] }
+
+[dev-dependencies]
+tempfile = "3"

@@ -1225,6 +1225,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "kotaro-egress"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "kotaro-security",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "kotaro-llm"
 version = "0.1.0"
 dependencies = [

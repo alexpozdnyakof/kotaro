@@ -402,8 +402,6 @@ mod tests {
         assert_ne!(container_name(), container_name());
     }
 
-    type Log = std::rc::Rc<std::cell::RefCell<Vec<String>>>;
-
     #[allow(clippy::type_complexity)]
     fn recorder(
         failures: &'static [(&'static str, &'static str)],

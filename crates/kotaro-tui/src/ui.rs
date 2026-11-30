@@ -17,9 +17,18 @@ pub fn render(frame: &mut Frame, app: &mut App) {
     let (rows, (cursor_row, cursor_col)) = layout_input(&app.input, app.cursor, input_width);
     let visible = rows.len().min(MAX_INPUT_ROWS);
 
+    let approval_lines = app
+        .approval
+        .as_ref()
+        .map(|r| approval_lines(r, usize::from(area.width.saturating_sub(2)).max(8)));
+    let bottom_height = match &approval_lines {
+        Some(lines) => lines.len() as u16 + 2,
+        None => visible as u16 + 2,
+    };
+
     let [feed_area, input_area, status_area] = Layout::vertical([
         Constraint::Min(1),
-        Constraint::Length(visible as u16 + 2),
+        Constraint::Length(bottom_height),
         Constraint::Length(1),
     ])
     .areas(area);
@@ -30,6 +39,20 @@ pub fn render(frame: &mut Frame, app: &mut App) {
     let end = lines.len() - app.scroll_back;
     let start = end.saturating_sub(height);
     frame.render_widget(Paragraph::new(lines[start..end].to_vec()), feed_area);
+
+    if let Some(lines) = approval_lines {
+        frame.render_widget(
+            Paragraph::new(lines).block(
+                Block::new()
+                    .borders(Borders::ALL)
+                    .border_style(Style::new().fg(Color::Yellow))
+                    .title(" approval needed "),
+            ),
+            input_area,
+        );
+        frame.render_widget(Paragraph::new(status_line(app)), status_area);
+        return;
+    }
 
     let first_row = (cursor_row + 1).saturating_sub(visible);
     let title = if app.running {
@@ -51,6 +74,43 @@ pub fn render(frame: &mut Frame, app: &mut App) {
     });
 
     frame.render_widget(Paragraph::new(status_line(app)), status_area);
+}
+
+const MAX_APPROVAL_SUMMARY_ROWS: usize = 6;
+
+fn approval_lines(request: &kotaro_core::ApprovalRequest, width: usize) -> Vec<Line<'static>> {
+    let class_color = match request.class {
+        kotaro_security::Class::Destructive => Color::Red,
+        _ => Color::Yellow,
+    };
+    let mut lines = vec![Line::from(vec![
+        Span::styled(
+            format!("[{}] ", request.class),
+            Style::new().fg(class_color).bold(),
+        ),
+        Span::styled(request.tool.clone(), Style::new().bold()),
+        Span::styled(format!("  {}", request.reason), Style::new().dim()),
+    ])];
+    let rows = wrap(&request.summary, width);
+    let total = rows.len();
+    lines.extend(
+        rows.into_iter()
+            .take(MAX_APPROVAL_SUMMARY_ROWS)
+            .map(Line::raw),
+    );
+    if total > MAX_APPROVAL_SUMMARY_ROWS {
+        lines.push(Line::styled(
+            format!("… {} more lines", total - MAX_APPROVAL_SUMMARY_ROWS),
+            Style::new().dim(),
+        ));
+    }
+    lines.push(Line::from(vec![
+        Span::styled("y", Style::new().green().bold()),
+        Span::raw("/Enter approve   "),
+        Span::styled("n", Style::new().red().bold()),
+        Span::raw("/Esc reject"),
+    ]));
+    lines
 }
 
 fn status_line(app: &App) -> Line<'static> {
@@ -518,5 +578,55 @@ mod tests {
 
         a.expand_tools = true;
         assert!(text(&a).contains("step one and two"));
+    }
+
+    #[test]
+    fn approval_panel_shows_command_class_and_choices() {
+        let mut a = app();
+        a.request_approval(kotaro_core::ApprovalRequest {
+            call_id: "c1".into(),
+            tool: "run".into(),
+            summary: "rm -rf build".into(),
+            class: kotaro_security::Class::Destructive,
+            reason: "overwrites files".into(),
+        });
+        let mut terminal = Terminal::new(TestBackend::new(60, 14)).unwrap();
+        terminal.draw(|f| render(f, &mut a)).unwrap();
+        let buf = terminal.backend().buffer();
+        let text: String = (0..14u16)
+            .map(|y| (0..60u16).map(|x| buf[(x, y)].symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        for needle in [
+            "approval needed",
+            "[destructive]",
+            "rm -rf build",
+            "overwrites files",
+            "approve",
+            "reject",
+        ] {
+            assert!(text.contains(needle), "missing {needle:?} in\n{text}");
+        }
+    }
+
+    #[test]
+    fn long_approval_summaries_are_cut_with_a_count() {
+        let request = kotaro_core::ApprovalRequest {
+            call_id: "c".into(),
+            tool: "run".into(),
+            summary: (0..30)
+                .map(|i| format!("line{i}"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+            class: kotaro_security::Class::Active,
+            reason: "r".into(),
+        };
+        let lines = approval_lines(&request, 40);
+        let text: Vec<String> = lines
+            .iter()
+            .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
+            .collect();
+        assert!(text.iter().any(|l| l.contains("24 more lines")), "{text:?}");
+        assert!(lines.len() <= MAX_APPROVAL_SUMMARY_ROWS + 3);
     }
 }

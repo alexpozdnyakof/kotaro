@@ -1,4 +1,4 @@
-use kotaro_core::EventKind;
+use kotaro_core::{ApprovalRequest, EventKind};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 const PAGE: usize = 10;
@@ -35,6 +35,8 @@ pub enum Action {
     Submit(String),
     Interrupt,
     Quit,
+    /// Answer to the pending approval request.
+    Decide(bool),
 }
 
 pub struct App {
@@ -46,6 +48,8 @@ pub struct App {
     pub scroll_back: usize,
     pub running: bool,
     pub expand_tools: bool,
+    /// An action waiting for the user to approve or reject it.
+    pub approval: Option<ApprovalRequest>,
     pub used_tokens: u64,
     pub window: u64,
     pub model: String,
@@ -63,6 +67,7 @@ impl App {
             scroll_back: 0,
             running: false,
             expand_tools: false,
+            approval: None,
             used_tokens: 0,
             window,
             model,
@@ -187,7 +192,21 @@ impl App {
         }
     }
 
+    pub fn request_approval(&mut self, request: ApprovalRequest) {
+        self.approval = Some(request);
+        self.scroll_back = 0;
+    }
+
+    /// Records the answer in the feed and clears the prompt.
+    pub fn decide(&mut self, approved: bool) {
+        if self.approval.take().is_some() {
+            let note = if approved { "approved" } else { "rejected" };
+            self.feed.push(Entry::Notice(note.into()));
+        }
+    }
+
     pub fn interrupted(&mut self) {
+        self.approval = None;
         self.running = false;
         self.close_streaming();
         self.feed.push(Entry::Notice("interrupted".into()));
@@ -198,6 +217,15 @@ impl App {
             return None;
         }
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        // While an action waits for approval the keyboard answers only that question.
+        if self.approval.is_some() {
+            return match key.code {
+                KeyCode::Char('y' | 'Y') | KeyCode::Enter => Some(Action::Decide(true)),
+                KeyCode::Char('n' | 'N') | KeyCode::Esc => Some(Action::Decide(false)),
+                KeyCode::Char('c') if ctrl => Some(Action::Interrupt),
+                _ => None,
+            };
+        }
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
 
@@ -481,5 +509,60 @@ mod tests {
         a.interrupted();
         assert!(!a.running);
         assert_eq!(a.feed.last(), Some(&Entry::Notice("interrupted".into())));
+    }
+
+    fn request() -> ApprovalRequest {
+        ApprovalRequest {
+            call_id: "c1".into(),
+            tool: "run".into(),
+            summary: "rm -rf build".into(),
+            class: kotaro_security::Class::Destructive,
+            reason: "destructive action".into(),
+        }
+    }
+
+    #[test]
+    fn approval_keys_answer_only_the_question() {
+        let mut a = app();
+        a.running = true;
+        a.request_approval(request());
+        // Typing must not leak into the input box while a prompt is open.
+        assert_eq!(press(&mut a, KeyCode::Char('x')), None);
+        assert_eq!(press(&mut a, KeyCode::Enter), Some(Action::Decide(true)));
+        assert_eq!(
+            press(&mut a, KeyCode::Char('y')),
+            Some(Action::Decide(true))
+        );
+        assert_eq!(
+            press(&mut a, KeyCode::Char('n')),
+            Some(Action::Decide(false))
+        );
+        assert_eq!(press(&mut a, KeyCode::Esc), Some(Action::Decide(false)));
+        assert!(a.input.is_empty());
+        assert_eq!(
+            a.on_key(key(KeyCode::Char('c'), KeyModifiers::CONTROL)),
+            Some(Action::Interrupt)
+        );
+    }
+
+    #[test]
+    fn deciding_clears_the_prompt_and_leaves_a_note() {
+        let mut a = app();
+        a.request_approval(request());
+        a.decide(false);
+        assert!(a.approval.is_none());
+        assert_eq!(a.feed.last(), Some(&Entry::Notice("rejected".into())));
+        // A stray second decision does nothing.
+        a.decide(true);
+        assert_eq!(a.feed.len(), 1);
+    }
+
+    #[test]
+    fn interrupting_drops_a_pending_approval() {
+        let mut a = app();
+        a.running = true;
+        a.request_approval(request());
+        a.interrupted();
+        assert!(a.approval.is_none());
     }
 }

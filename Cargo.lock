@@ -1156,6 +1156,7 @@ dependencies = [
  "clap",
  "kotaro-core",
  "kotaro-llm",
+ "kotaro-security",
  "kotaro-tools",
  "kotaro-tui",
  "tokio",
@@ -1220,8 +1221,10 @@ dependencies = [
 name = "kotaro-tui"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "kotaro-core",
  "kotaro-llm",
+ "kotaro-security",
  "ratatui",
  "textwrap",
  "tokio",

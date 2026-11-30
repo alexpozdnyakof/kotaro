@@ -8,12 +8,13 @@ use std::io;
 use std::sync::Arc;
 use std::time::Duration;
 
-use kotaro_core::{Agent, AgentEvent};
+use async_trait::async_trait;
+use kotaro_core::{Agent, AgentEvent, ApprovalRequest, Approver};
 use kotaro_llm::Message;
 use ratatui::DefaultTerminal;
 use ratatui::crossterm::event::{self, Event};
-use tokio::sync::Mutex;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use tokio::sync::{Mutex, oneshot};
 use tokio::task::JoinHandle;
 
 pub use app::{Action, App, Entry, ToolOutcome};
@@ -25,14 +26,44 @@ pub struct TuiConfig {
     pub context_window: u64,
 }
 
+/// An approval request together with the way back to the agent waiting on it.
+pub struct PendingApproval {
+    pub request: ApprovalRequest,
+    pub reply: oneshot::Sender<bool>,
+}
+
+/// Forwards the agent's approval questions to the TUI. Give it to the agent's `Gate` and
+/// pass the receiver to [`run`].
+pub struct ChannelApprover {
+    tx: UnboundedSender<PendingApproval>,
+}
+
+pub fn approval_channel() -> (ChannelApprover, UnboundedReceiver<PendingApproval>) {
+    let (tx, rx) = unbounded_channel();
+    (ChannelApprover { tx }, rx)
+}
+
+#[async_trait]
+impl Approver for ChannelApprover {
+    async fn approve(&self, request: ApprovalRequest) -> bool {
+        let (reply, answer) = oneshot::channel();
+        if self.tx.send(PendingApproval { request, reply }).is_err() {
+            return false;
+        }
+        // A dropped sender (turn interrupted, TUI closed) counts as a rejection.
+        answer.await.unwrap_or(false)
+    }
+}
+
 /// Runs the TUI until the user quits. Takes over the terminal and always restores it.
 pub async fn run(
     agent: Agent,
     events: UnboundedReceiver<AgentEvent>,
+    approvals: UnboundedReceiver<PendingApproval>,
     config: TuiConfig,
 ) -> io::Result<()> {
     let mut terminal = ratatui::init();
-    let result = event_loop(&mut terminal, Arc::new(agent), events, config).await;
+    let result = event_loop(&mut terminal, Arc::new(agent), events, approvals, config).await;
     ratatui::restore();
     result
 }
@@ -41,8 +72,10 @@ async fn event_loop(
     terminal: &mut DefaultTerminal,
     agent: Arc<Agent>,
     mut events: UnboundedReceiver<AgentEvent>,
+    mut approvals: UnboundedReceiver<PendingApproval>,
     config: TuiConfig,
 ) -> io::Result<()> {
+    let mut reply: Option<oneshot::Sender<bool>> = None;
     let mut app = App::new(config.model, config.context_window);
     let history = Arc::new(Mutex::new(Vec::<Message>::new()));
     let (key_tx, mut key_rx) = unbounded_channel();
@@ -65,7 +98,14 @@ async fn event_loop(
                         let start_len = history.lock().await.len();
                         turn = Some((spawn_turn(&agent, &history, text, &done_tx), start_len));
                     }
+                    Some(Action::Decide(approved)) => {
+                        app.decide(approved);
+                        if let Some(reply) = reply.take() {
+                            let _ = reply.send(approved);
+                        }
+                    }
                     Some(Action::Interrupt) => {
+                        reply = None;
                         if let Some((handle, start_len)) = turn.take() {
                             handle.abort();
                             // Pick up what the agent managed to emit before it was cut off.
@@ -78,6 +118,10 @@ async fn event_loop(
                     }
                     None => {}
                 }
+            }
+            Some(pending) = approvals.recv() => {
+                app.request_approval(pending.request);
+                reply = Some(pending.reply);
             }
             Some(e) = events.recv() => app.apply_event(&e.kind),
             Some(result) = done_rx.recv() => {
@@ -189,5 +233,42 @@ mod tests {
             ]
         );
         assert!(!app.running);
+    }
+
+    fn request() -> ApprovalRequest {
+        ApprovalRequest {
+            call_id: "c1".into(),
+            tool: "run".into(),
+            summary: "nmap example.com".into(),
+            class: kotaro_security::Class::Active,
+            reason: "active action".into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn channel_approver_returns_the_users_answer() {
+        for answer in [true, false] {
+            let (approver, mut rx) = approval_channel();
+            let waiting = tokio::spawn(async move { approver.approve(request()).await });
+            let pending = rx.recv().await.unwrap();
+            assert_eq!(pending.request, request());
+            pending.reply.send(answer).unwrap();
+            assert_eq!(waiting.await.unwrap(), answer);
+        }
+    }
+
+    #[tokio::test]
+    async fn dropped_reply_counts_as_rejection() {
+        let (approver, mut rx) = approval_channel();
+        let waiting = tokio::spawn(async move { approver.approve(request()).await });
+        drop(rx.recv().await.unwrap());
+        assert!(!waiting.await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn closed_tui_counts_as_rejection() {
+        let (approver, rx) = approval_channel();
+        drop(rx);
+        assert!(!approver.approve(request()).await);
     }
 }

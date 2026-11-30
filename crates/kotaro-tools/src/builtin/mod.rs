@@ -12,6 +12,7 @@ pub use fs::{ListDir, ReadFile, WriteFile};
 pub use run::Run;
 
 use crate::Registry;
+use crate::sandbox::SandboxConfig;
 
 /// Largest tool output handed back to the model. Bigger output is cut in the middle for now;
 /// milestone 5 replaces this with file artifacts and summaries.
@@ -21,6 +22,8 @@ pub const MAX_OUTPUT_BYTES: usize = 16 * 1024;
 pub struct Workspace {
     pub root: PathBuf,
     pub policy: Arc<Policy>,
+    /// When enabled, `run` executes inside the container sandbox.
+    pub sandbox: Option<Arc<SandboxConfig>>,
 }
 
 impl Workspace {
@@ -28,7 +31,13 @@ impl Workspace {
         Self {
             root: root.into(),
             policy,
+            sandbox: None,
         }
+    }
+
+    pub fn with_sandbox(mut self, config: SandboxConfig) -> Self {
+        self.sandbox = Some(Arc::new(config));
+        self
     }
 
     /// Resolves a model-supplied path against the project root without touching the disk.

@@ -12,6 +12,7 @@ use kotaro_security::{Journal, Redactor, load_policy};
 use kotaro_tools::ask::{AskUser, Asker, AutoAnswer, NoUser};
 use kotaro_tools::mcp::{McpServers, load_config as load_mcp_config};
 use kotaro_tools::planning::{MemoryAdd, MemorySearch, PlanAdd, PlanSet, PlanUpdate};
+use kotaro_tools::sandbox;
 use kotaro_tools::skills::{SkillSet, SkillTool};
 use kotaro_tools::{Registry, builtin};
 use kotaro_tui::TuiConfig;
@@ -67,11 +68,28 @@ struct ModelArgs {
 }
 
 #[derive(Subcommand)]
+enum SandboxAction {
+    /// Build the sandbox image from docker/sandbox.Dockerfile.
+    Build,
+    /// Create the internal network and start the egress proxy with the project's scope.yaml.
+    Up,
+    /// Stop the proxy and remove the network.
+    Down,
+    /// Show whether the proxy is running.
+    Status,
+}
+
+#[derive(Subcommand)]
 enum Command {
     /// List recorded sessions of this project.
     Sessions,
     /// Check the integrity of the action journal.
     Journal,
+    /// Manage the container sandbox and its egress proxy.
+    Sandbox {
+        #[command(subcommand)]
+        action: SandboxAction,
+    },
     /// Run a task headlessly and print the result.
     Run {
         task: String,
@@ -117,9 +135,11 @@ async fn secure_setup(
             .context("cannot open the journal")?,
     );
     let mut tools = Registry::new();
+    let sandbox_config = sandbox::load_config(global_config_dir().as_deref(), Some(&project_dir))
+        .context("invalid sandbox.yaml")?;
     builtin::register_all(
         &mut tools,
-        &builtin::Workspace::new(root.clone(), policy.clone()),
+        &builtin::Workspace::new(root.clone(), policy.clone()).with_sandbox(sandbox_config),
     );
     let memory = Arc::new(
         Memory::open(project_dir.join("memory.db")).context("cannot open project memory")?,
@@ -178,6 +198,52 @@ fn print_sessions(dir: &std::path::Path) -> Result<()> {
     Ok(())
 }
 
+fn sandbox_cmd(action: &SandboxAction) -> Result<()> {
+    let root = std::env::current_dir()?;
+    let project = root.join(".kotaro");
+    let cfg = sandbox::load_config(global_config_dir().as_deref(), Some(&project))
+        .context("invalid sandbox.yaml")?;
+    let mut exec = |args: &[String]| sandbox::exec_docker(&cfg.docker, args);
+    match action {
+        SandboxAction::Build => {
+            // The image is built from this repository's Dockerfile, wherever kotaro runs from.
+            let ctx = sandbox::default_context();
+            let out = std::process::Command::new(&cfg.docker)
+                .args(cfg.build_args(&ctx))
+                .status()
+                .with_context(|| format!("could not run `{}`", cfg.docker))?;
+            anyhow::ensure!(out.success(), "docker build failed");
+        }
+        SandboxAction::Up => {
+            cfg.up(
+                &project.join("scope.yaml"),
+                &project.join("egress"),
+                &mut exec,
+            )
+            .map_err(anyhow::Error::msg)?;
+            println!(
+                "sandbox up: proxy `{}` on network `{}`",
+                cfg.proxy_container, cfg.network
+            );
+            if !cfg.enabled {
+                println!("note: set `enabled: true` in .kotaro/sandbox.yaml so that `run` uses it");
+            }
+        }
+        SandboxAction::Down => {
+            cfg.down(&mut exec).map_err(anyhow::Error::msg)?;
+            println!("sandbox down");
+        }
+        SandboxAction::Status => {
+            let state = cfg.status(&mut exec).map_err(anyhow::Error::msg)?;
+            println!(
+                "proxy: {state} (sandbox {})",
+                if cfg.enabled { "enabled" } else { "disabled" }
+            );
+        }
+    }
+    Ok(())
+}
+
 fn verify_journal_cmd() -> Result<()> {
     let path = std::env::current_dir()?
         .join(".kotaro")
@@ -225,6 +291,7 @@ async fn main() -> Result<()> {
     match &cli.command {
         Some(Command::Sessions) => return print_sessions(&sessions_dir),
         Some(Command::Journal) => return verify_journal_cmd(),
+        Some(Command::Sandbox { action }) => return sandbox_cmd(action),
         _ => {}
     }
     let m = cli.model;
@@ -260,7 +327,7 @@ async fn main() -> Result<()> {
     };
 
     match cli.command {
-        Some(Command::Sessions | Command::Journal) => {
+        Some(Command::Sessions | Command::Journal | Command::Sandbox { .. }) => {
             unreachable!("handled before the model is needed")
         }
         None => {

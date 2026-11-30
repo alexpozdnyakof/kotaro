@@ -145,7 +145,7 @@ impl Egress {
         }
     }
 
-    async fn handle(&self, mut client: TcpStream) -> std::io::Result<()> {
+    async fn handle(&self, client: TcpStream) -> std::io::Result<()> {
         let mut first = [0u8; 1];
         if client.peek(&mut first).await? == 0 {
             return Ok(());

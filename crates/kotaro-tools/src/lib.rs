@@ -6,6 +6,7 @@ pub mod mcp;
 mod mock;
 pub mod planning;
 mod registry;
+pub mod sandbox;
 pub mod skills;
 
 pub use mock::MockTool;

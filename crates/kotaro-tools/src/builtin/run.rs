@@ -3,12 +3,13 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use kotaro_llm::ToolSpec;
-use kotaro_security::Assessment;
+use kotaro_security::{Assessment, Class};
 use serde_json::{Value, json};
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 
 use super::{Workspace, limit_output};
+use crate::sandbox::{SandboxConfig, container_name};
 use crate::{Tool, ToolError};
 
 const DEFAULT_TIMEOUT_SECS: u64 = 120;
@@ -29,6 +30,12 @@ impl Run {
     pub fn new(ws: Workspace) -> Self {
         Self(ws)
     }
+
+    /// The sandbox config if this call should run in the container.
+    fn sandboxed(&self, args: &Value) -> Option<&SandboxConfig> {
+        let on_host = args["on_host"].as_bool().unwrap_or(false);
+        self.0.sandbox.as_deref().filter(|c| c.enabled && !on_host)
+    }
 }
 
 #[async_trait]
@@ -41,7 +48,8 @@ impl Tool for Run {
                 "type": "object",
                 "properties": {
                     "command": {"type": "string"},
-                    "timeout_secs": {"type": "integer", "description": "Default 120, maximum 600."}
+                    "timeout_secs": {"type": "integer", "description": "Default 120, maximum 600."},
+                    "on_host": {"type": "boolean", "description": "Run on the host instead of in the sandbox. Needs approval; use only for tools that cannot work in the sandbox (raw sockets)."}
                 },
                 "required": ["command"]
             }),
@@ -49,9 +57,16 @@ impl Tool for Run {
     }
 
     fn assess(&self, args: &Value) -> Assessment {
-        self.0
+        let mut a = self
+            .0
             .policy
-            .assess_command(args["command"].as_str().unwrap_or(""))
+            .assess_command(args["command"].as_str().unwrap_or(""));
+        if self.sandboxed(args).is_none() && self.0.sandbox.as_ref().is_some_and(|s| s.enabled) {
+            // The caller asked to leave the sandbox: that is never silent.
+            a.class = a.class.max(Class::Active);
+            a.note = Some("runs on the host, outside the sandbox".into());
+        }
+        a
     }
 
     async fn call(&self, args: Value) -> Result<String, ToolError> {
@@ -65,17 +80,34 @@ impl Tool for Run {
                 .clamp(1, MAX_TIMEOUT_SECS),
         );
 
-        let mut child = Command::new("sh")
-            .arg("-c")
-            .arg(command)
-            .current_dir(&self.0.root)
+        let sandbox = self.sandboxed(&args);
+        let container = sandbox.map(|_| container_name());
+        let mut cmd = match (sandbox, &container) {
+            (Some(cfg), Some(name)) => {
+                let mut c = Command::new(&cfg.docker);
+                c.args(cfg.run_args(&self.0.root, name, command));
+                c
+            }
+            _ => {
+                let mut c = Command::new("sh");
+                c.arg("-c").arg(command).current_dir(&self.0.root);
+                c
+            }
+        };
+        let mut child = cmd
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true)
             .process_group(0)
             .spawn()
-            .map_err(|e| ToolError::Failed(format!("failed to start: {e}")))?;
+            .map_err(|e| match sandbox {
+                Some(cfg) => ToolError::Failed(format!(
+                    "the sandbox is enabled but `{}` could not start: {e}. Install a Docker-compatible runtime or set `enabled: false` in sandbox.yaml.",
+                    cfg.docker
+                )),
+                None => ToolError::Failed(format!("failed to start: {e}")),
+            })?;
 
         let pgid = child.id();
         let stdout = child.stdout.take().expect("piped");
@@ -98,6 +130,12 @@ impl Tool for Run {
                 return Err(ToolError::Failed(format!("I/O error: {e}")));
             }
             Err(_) => {
+                // The container outlives the docker client, so stop it by name.
+                if let (Some(cfg), Some(name)) = (sandbox, &container) {
+                    let _ = std::process::Command::new(&cfg.docker)
+                        .args(cfg.kill_args(name))
+                        .output();
+                }
                 // Kill the whole process group, not just `sh`, or its children outlive us.
                 if let Some(pgid) = pgid {
                     // SAFETY: plain syscall with integer arguments.
@@ -120,6 +158,14 @@ impl Tool for Run {
             text.push_str(&err);
         }
         let mut text = limit_output(&text, RUN_MAX_BYTES);
+        if sandbox.is_some() && !status.success() {
+            if err.contains("Cannot connect to the Docker daemon") {
+                text.push_str("\n[the container runtime is not running; start it, then run `kotaro sandbox up`]");
+            }
+            if err.contains("Unable to find image") {
+                text.push_str("\n[the sandbox image is missing; run `kotaro sandbox build`]");
+            }
+        }
         if status.success() {
             if text.is_empty() {
                 text.push_str("[no output]");
@@ -153,6 +199,7 @@ async fn read_capped(mut reader: impl AsyncReadExt + Unpin) -> std::io::Result<V
 mod tests {
     use std::sync::Arc;
 
+    use crate::sandbox::SandboxConfig;
     use kotaro_security::{Class, Decision, PermissionsFile, Policy};
 
     use super::*;
@@ -235,6 +282,125 @@ mod tests {
         assert!(matches!(r.0.policy.decide(&a), Decision::Ask { .. }));
         assert_eq!(
             r.0.policy.decide(&r.assess(&json!({"command": "ls"}))),
+            Decision::Allow
+        );
+    }
+
+    /// A stand-in for `docker`: logs its arguments and, for `run`, executes the final
+    /// argument (the command) locally, as the container's `sh -c` would.
+    fn fake_docker(dir: &std::path::Path) -> (String, std::path::PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+        let log = dir.join("docker.log");
+        let script = dir.join("fake-docker");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\necho \"$@\" >> {log}\ncase \"$1\" in run) for a; do last=\"$a\"; done; exec sh -c \"$last\";; *) exit 0;; esac\n",
+                log = log.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        (script.display().to_string(), log)
+    }
+
+    fn sandboxed_run(dir: &std::path::Path, docker: &str, enabled: bool) -> Run {
+        let cfg = SandboxConfig {
+            enabled,
+            docker: docker.into(),
+            ..Default::default()
+        };
+        Run::new(
+            Workspace::new(dir, Arc::new(Policy::new(PermissionsFile::default(), None)))
+                .with_sandbox(cfg),
+        )
+    }
+
+    #[tokio::test]
+    async fn sandboxed_commands_go_through_docker_with_the_lockdown_flags() {
+        let dir = tempfile::tempdir().unwrap();
+        let (docker, log) = fake_docker(dir.path());
+        let out = sandboxed_run(dir.path(), &docker, true)
+            .call(json!({"command": "echo inside"}))
+            .await
+            .unwrap();
+        assert_eq!(out.trim(), "inside");
+        let logged = std::fs::read_to_string(log).unwrap();
+        for flag in [
+            "--cap-drop=ALL",
+            "--read-only",
+            "--network=kotaro-internal",
+            "HTTPS_PROXY=http://kotaro-egress:3128",
+            "echo inside",
+        ] {
+            assert!(logged.contains(flag), "missing {flag}: {logged}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_disabled_sandbox_runs_on_the_host() {
+        let dir = tempfile::tempdir().unwrap();
+        let (docker, log) = fake_docker(dir.path());
+        sandboxed_run(dir.path(), &docker, false)
+            .call(json!({"command": "echo hi"}))
+            .await
+            .unwrap();
+        assert!(
+            !log.exists(),
+            "docker must not be called when the sandbox is off"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_missing_runtime_is_an_error_not_a_silent_host_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("ran-on-host");
+        let cmd = format!("touch {}", marker.display());
+        let err = sandboxed_run(dir.path(), "/no/such/docker", true)
+            .call(json!({"command": cmd}))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("sandbox is enabled"), "{err}");
+        assert!(
+            !marker.exists(),
+            "must not fall back to running on the host"
+        );
+    }
+
+    #[tokio::test]
+    async fn timeouts_kill_the_container_by_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let (docker, log) = fake_docker(dir.path());
+        let err = sandboxed_run(dir.path(), &docker, true)
+            .call(json!({"command": "sleep 30", "timeout_secs": 1}))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("timed out"));
+        let logged = std::fs::read_to_string(log).unwrap();
+        assert!(
+            logged.lines().any(|l| l.starts_with("kill kotaro-run-")),
+            "{logged}"
+        );
+    }
+
+    #[test]
+    fn leaving_the_sandbox_needs_approval() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = sandboxed_run(dir.path(), "docker", true);
+        let policy = r.0.policy.clone();
+        assert_eq!(
+            policy.decide(&r.assess(&json!({"command": "ls"}))),
+            Decision::Allow
+        );
+        let host = r.assess(&json!({"command": "ls", "on_host": true}));
+        assert!(matches!(policy.decide(&host), Decision::Ask { .. }));
+        assert!(host.note.unwrap().contains("outside the sandbox"));
+        // With the sandbox off, on_host changes nothing.
+        let off = sandboxed_run(dir.path(), "docker", false);
+        assert_eq!(
+            policy.decide(&off.assess(&json!({"command": "ls", "on_host": true}))),
             Decision::Allow
         );
     }

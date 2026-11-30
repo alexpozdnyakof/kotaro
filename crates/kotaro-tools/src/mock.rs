@@ -14,6 +14,7 @@ pub struct MockTool {
     response: Result<String, String>,
     calls: Arc<Mutex<Vec<Value>>>,
     class: Class,
+    untrusted: bool,
 }
 
 impl MockTool {
@@ -23,6 +24,7 @@ impl MockTool {
             response: Ok(response.into()),
             calls: Arc::default(),
             class: Class::Read,
+            untrusted: false,
         }
     }
 
@@ -32,12 +34,19 @@ impl MockTool {
             response: Err(error.into()),
             calls: Arc::default(),
             class: Class::Read,
+            untrusted: false,
         }
     }
 
     /// The class the tool reports for every call (default `read`).
     pub fn with_class(mut self, class: Class) -> Self {
         self.class = class;
+        self
+    }
+
+    /// Marks the output as coming from outside, so it is wrapped and scanned for injections.
+    pub fn untrusted(mut self) -> Self {
+        self.untrusted = true;
         self
     }
 
@@ -54,6 +63,10 @@ impl Tool for MockTool {
             description: format!("mock tool {}", self.name),
             parameters: json!({ "type": "object" }),
         }
+    }
+
+    fn untrusted(&self) -> bool {
+        self.untrusted
     }
 
     fn assess(&self, _args: &Value) -> Assessment {

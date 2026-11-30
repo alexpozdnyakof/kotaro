@@ -16,6 +16,12 @@ pub enum ToolError {
 pub trait Tool: Send + Sync {
     fn spec(&self) -> ToolSpec;
 
+    /// True when the output carries content from outside (files, network, command output),
+    /// which must be treated as data and checked for prompt injection.
+    fn untrusted(&self) -> bool {
+        true
+    }
+
     /// Judges what a call would do before it runs. Anything a tool does not classify itself
     /// is `active`: unknown means ask.
     fn assess(&self, args: &Value) -> Assessment {

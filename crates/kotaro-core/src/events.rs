@@ -26,6 +26,16 @@ pub enum EventKind {
     },
     /// The plan changed (or was first seen). Carries the whole plan.
     PlanChanged(Vec<kotaro_memory::PlanTask>),
+    /// Tool output matched injection heuristics and was quarantined.
+    InjectionFlagged {
+        tool: String,
+        reasons: Vec<String>,
+    },
+    /// Older history was replaced by a summary.
+    Compacted {
+        before_tokens: u64,
+        after_tokens: u64,
+    },
     ContextStats {
         used_tokens: u64,
     },

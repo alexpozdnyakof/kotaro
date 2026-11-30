@@ -150,6 +150,13 @@ impl App {
                     });
                 }
             }
+            EventKind::InjectionFlagged { tool, reasons } => self.feed.push(Entry::Error(format!(
+                "possible prompt injection in the output of `{tool}`: {}. Quarantined; the next action will ask for approval.",
+                reasons.join("; ")
+            ))),
+            EventKind::Compacted { before_tokens, after_tokens } => self.feed.push(Entry::Notice(format!(
+                "context compacted: ~{before_tokens} → ~{after_tokens} tokens"
+            ))),
             EventKind::PlanChanged(plan) => self.plan = plan.clone(),
             EventKind::ContextStats { used_tokens } => self.used_tokens = *used_tokens,
             EventKind::Finished { .. } => self.close_streaming(),

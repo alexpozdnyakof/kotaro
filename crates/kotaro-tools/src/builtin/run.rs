@@ -8,12 +8,14 @@ use serde_json::{Value, json};
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 
-use super::{MAX_OUTPUT_BYTES, Workspace, limit_output};
+use super::{Workspace, limit_output};
 use crate::{Tool, ToolError};
 
 const DEFAULT_TIMEOUT_SECS: u64 = 120;
 const MAX_TIMEOUT_SECS: u64 = 600;
 /// Per-stream capture limit, so a runaway command cannot fill memory.
+/// Largest output `run` returns; the agent shrinks it further for the model.
+const RUN_MAX_BYTES: usize = 256 * 1024;
 const CAPTURE_BYTES: u64 = 4 * 1024 * 1024;
 
 /// Runs a shell command in the project directory.
@@ -117,7 +119,7 @@ impl Tool for Run {
             text.push_str("[stderr]\n");
             text.push_str(&err);
         }
-        let mut text = limit_output(&text, MAX_OUTPUT_BYTES);
+        let mut text = limit_output(&text, RUN_MAX_BYTES);
         if status.success() {
             if text.is_empty() {
                 text.push_str("[no output]");
@@ -217,10 +219,10 @@ mod tests {
     async fn huge_output_is_truncated() {
         let dir = tempfile::tempdir().unwrap();
         let out = run(dir.path())
-            .call(json!({"command": "yes line | head -c 200000"}))
+            .call(json!({"command": "yes line | head -c 2000000"}))
             .await
             .unwrap();
-        assert!(out.len() < MAX_OUTPUT_BYTES + 100);
+        assert!(out.len() < RUN_MAX_BYTES + 100);
         assert!(out.contains("bytes omitted"));
     }
 

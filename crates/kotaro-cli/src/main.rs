@@ -53,6 +53,9 @@ struct ModelArgs {
     context_window: u64,
     #[arg(long, global = true, default_value_t = 20)]
     max_steps: usize,
+    /// Small model for summaries and injection checks (same server as --model).
+    #[arg(long, global = true, env = "KOTARO_AUX_MODEL")]
+    aux_model: Option<String>,
     #[arg(long, global = true)]
     system: Option<String>,
 }
@@ -124,16 +127,31 @@ async fn main() -> Result<()> {
     let model = m.model.context("--model (or KOTARO_MODEL) is required")?;
 
     let provider = Arc::new(OpenAiCompat::new(OpenAiConfig {
-        base_url: m.base_url,
+        base_url: m.base_url.clone(),
         model: model.clone(),
-        api_key: m.api_key,
+        api_key: m.api_key.clone(),
     }));
     let (tx, mut rx) = unbounded_channel();
+    let aux: Option<Arc<dyn kotaro_llm::LlmProvider>> = m.aux_model.map(|name| {
+        Arc::new(OpenAiCompat::new(OpenAiConfig {
+            base_url: m.base_url.clone(),
+            model: name,
+            api_key: m.api_key.clone(),
+        })) as Arc<dyn kotaro_llm::LlmProvider>
+    });
+    let artifacts = std::env::current_dir()
+        .ok()
+        .map(|d| d.join(".kotaro").join("artifacts"));
     let config = AgentConfig {
         system_prompt: m
             .system
             .unwrap_or_else(|| DEFAULT_SYSTEM_PROMPT.to_string()),
         max_steps: m.max_steps,
+        context: kotaro_core::ContextConfig {
+            window: m.context_window,
+            artifacts_dir: artifacts,
+            ..Default::default()
+        },
         ..Default::default()
     };
 
@@ -145,6 +163,10 @@ async fn main() -> Result<()> {
             let agent = Agent::new(provider, tools, config, tx)
                 .with_gate(gate)
                 .with_memory(memory);
+            let agent = match aux {
+                Some(aux) => agent.with_aux(aux),
+                None => agent,
+            };
             let tui = TuiConfig {
                 model,
                 context_window: m.context_window,
@@ -179,6 +201,10 @@ async fn main() -> Result<()> {
             let agent = Agent::new(provider, tools, config, tx)
                 .with_gate(gate)
                 .with_memory(memory);
+            let agent = match aux {
+                Some(aux) => agent.with_aux(aux),
+                None => agent,
+            };
             let printer = tokio::spawn(async move {
                 while let Some(event) = rx.recv().await {
                     match event.kind {

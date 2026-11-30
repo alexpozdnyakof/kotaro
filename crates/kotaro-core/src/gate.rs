@@ -68,8 +68,19 @@ impl Gate {
         self
     }
 
-    pub(crate) async fn check(&self, ctx: &CallContext<'_>, assessment: &Assessment) -> Verdict {
-        let decision = self.policy.decide(assessment);
+    pub(crate) async fn check(
+        &self,
+        ctx: &CallContext<'_>,
+        assessment: &Assessment,
+        tainted: bool,
+    ) -> Verdict {
+        let mut decision = self.policy.decide(assessment);
+        // Right after output that looked like an injection, even harmless calls need a human.
+        if tainted && decision == Decision::Allow {
+            decision = Decision::Ask {
+                reason: "the previous tool output looked like a prompt injection".into(),
+            };
+        }
         let (verdict, label) = match decision {
             Decision::Allow => (
                 Verdict::Run {

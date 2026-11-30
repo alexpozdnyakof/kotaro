@@ -139,6 +139,10 @@ impl Tool for AskUser {
         }
     }
 
+    fn untrusted(&self) -> bool {
+        false
+    }
+
     fn assess(&self, _: &Value) -> Assessment {
         Assessment::new(Class::Read, "ask_user")
     }

@@ -53,6 +53,10 @@ impl Tool for PlanSet {
         }
     }
 
+    fn untrusted(&self) -> bool {
+        false
+    }
+
     /// A first plan, or a replan once work has started, needs the user's approval.
     fn assess(&self, args: &Value) -> Assessment {
         let tasks: Vec<NewTask> = serde_json::from_value(args["tasks"].clone()).unwrap_or_default();
@@ -107,6 +111,10 @@ impl Tool for PlanUpdate {
         }
     }
 
+    fn untrusted(&self) -> bool {
+        false
+    }
+
     fn assess(&self, _: &Value) -> Assessment {
         Assessment::new(Class::Read, "plan_update")
     }
@@ -145,6 +153,10 @@ impl Tool for PlanAdd {
                 "required": ["title"]
             }),
         }
+    }
+
+    fn untrusted(&self) -> bool {
+        false
     }
 
     fn assess(&self, _: &Value) -> Assessment {
@@ -209,6 +221,10 @@ impl Tool for MemoryAdd {
                 "required": ["kind"]
             }),
         }
+    }
+
+    fn untrusted(&self) -> bool {
+        false
     }
 
     fn assess(&self, _: &Value) -> Assessment {
@@ -299,6 +315,10 @@ impl Tool for MemorySearch {
                 "required": ["query"]
             }),
         }
+    }
+
+    fn untrusted(&self) -> bool {
+        false
     }
 
     fn assess(&self, _: &Value) -> Assessment {

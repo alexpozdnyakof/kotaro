@@ -94,13 +94,16 @@ impl Agent {
             })
             .await?;
 
+            let streamed_text = !completion.text.is_empty();
             let (text, calls) = if completion.tool_calls.is_empty() {
                 toolcall::extract_text_calls(&completion.text)
             } else {
                 (completion.text, completion.tool_calls)
             };
 
-            if !text.is_empty() {
+            // Sent even when empty after tool-call extraction, so frontends can drop the
+            // raw streamed text.
+            if streamed_text {
                 self.emit(EventKind::AssistantMessage(text.clone()));
             }
             history.push(Message::assistant(text.clone(), calls.clone()));

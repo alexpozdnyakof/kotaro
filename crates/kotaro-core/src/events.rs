@@ -24,6 +24,8 @@ pub enum EventKind {
         output: String,
         is_error: bool,
     },
+    /// The plan changed (or was first seen). Carries the whole plan.
+    PlanChanged(Vec<kotaro_memory::PlanTask>),
     ContextStats {
         used_tokens: u64,
     },

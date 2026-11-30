@@ -1,14 +1,18 @@
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use kotaro_llm::{
     ChatRequest, CompletionBuilder, LlmError, LlmProvider, Message, StreamEvent, ToolCall, tokens,
     toolcall,
 };
+use kotaro_memory::{Memory, PlanTask};
 use kotaro_tools::Registry;
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::gate::{CallContext, Gate, Verdict};
 use crate::{AgentEvent, EventKind};
+
+/// Upper bound for the project-state block added to the system prompt (about 1k tokens).
+const MEMORY_HEADER_CHARS: usize = 4000;
 
 #[derive(Debug, Clone)]
 pub struct AgentConfig {
@@ -46,6 +50,8 @@ pub struct Agent {
     config: AgentConfig,
     events: UnboundedSender<AgentEvent>,
     gate: Option<Gate>,
+    memory: Option<Arc<Memory>>,
+    last_plan: Mutex<Vec<PlanTask>>,
 }
 
 impl Agent {
@@ -61,6 +67,44 @@ impl Agent {
             config,
             events,
             gate: None,
+            memory: None,
+            last_plan: Mutex::default(),
+        }
+    }
+
+    /// Shows the plan and a memory summary to the model on every step, and tells frontends
+    /// whenever the plan changes.
+    pub fn with_memory(mut self, memory: Arc<Memory>) -> Self {
+        self.memory = Some(memory);
+        self
+    }
+
+    /// Emits `PlanChanged` if the plan differs from the one last announced.
+    fn announce_plan(&self) {
+        let Some(memory) = &self.memory else { return };
+        let Ok(plan) = memory.plan() else { return };
+        let mut last = self.last_plan.lock().unwrap_or_else(|e| e.into_inner());
+        if *last != plan {
+            *last = plan.clone();
+            self.emit(EventKind::PlanChanged(plan));
+        }
+    }
+
+    /// The system prompt plus the memory header, rebuilt on every step.
+    fn system_message(&self) -> Option<String> {
+        let header = self
+            .memory
+            .as_ref()
+            .and_then(|m| m.header(MEMORY_HEADER_CHARS).ok())
+            .unwrap_or_default();
+        match (self.config.system_prompt.is_empty(), header.is_empty()) {
+            (true, true) => None,
+            (false, true) => Some(self.config.system_prompt.clone()),
+            (true, false) => Some(header),
+            (false, false) => Some(format!(
+                "{}\n\n# Project state\n{header}",
+                self.config.system_prompt
+            )),
         }
     }
 
@@ -88,11 +132,12 @@ impl Agent {
         user_input: &str,
     ) -> Result<String, AgentError> {
         history.push(Message::user(user_input));
+        self.announce_plan();
 
         for step in 1..=self.config.max_steps {
             let mut messages = Vec::with_capacity(history.len() + 1);
-            if !self.config.system_prompt.is_empty() {
-                messages.push(Message::system(&self.config.system_prompt));
+            if let Some(system) = self.system_message() {
+                messages.push(Message::system(system));
             }
             messages.extend(history.iter().cloned());
             self.emit(EventKind::ContextStats {
@@ -141,6 +186,7 @@ impl Agent {
                     is_error,
                 });
                 history.push(Message::tool_result(call.id, output));
+                self.announce_plan();
             }
         }
         Err(AgentError::MaxSteps(self.config.max_steps))
@@ -542,6 +588,87 @@ mod tests {
             let (out, _) = run_once(&tool, gate(Arc::new(AllowAll)).with_journal(journal)).await;
             assert!(tool.calls().is_empty(), "no journal, no action");
             assert!(out.contains("journal"), "{out}");
+        }
+    }
+
+    mod with_memory {
+        use kotaro_memory::{NewTask, Status};
+        use kotaro_tools::planning::PlanUpdate;
+
+        use super::*;
+
+        fn task(t: &str) -> NewTask {
+            NewTask {
+                title: t.into(),
+                ..Default::default()
+            }
+        }
+
+        #[tokio::test]
+        async fn the_plan_is_shown_to_the_model_on_every_step() {
+            let memory = Arc::new(Memory::in_memory().unwrap());
+            memory.plan_set(&[task("Recon"), task("Report")]).unwrap();
+            memory.plan_update("1", Status::InProgress, None).unwrap();
+            let tool = MockTool::new("t", "ok");
+            let script = vec![calls(vec![call("c1", "t", "{}")]), text("done")];
+            let (agent, provider, _rx) = setup(script, &tool, 5);
+            let agent = agent.with_memory(memory);
+            agent.run(&mut Vec::new(), "go").await.unwrap();
+
+            for request in provider.requests() {
+                let system = &request.messages[0];
+                assert_eq!(system.role, Role::System);
+                assert!(
+                    system.content.contains("[~] 1 Recon")
+                        && system.content.contains("Current task: 1 Recon"),
+                    "{}",
+                    system.content
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn plan_changes_are_announced_once_each() {
+            let memory = Arc::new(Memory::in_memory().unwrap());
+            memory.plan_set(&[task("a"), task("b")]).unwrap();
+            let mut tools = Registry::new();
+            tools.register(PlanUpdate(memory.clone()));
+            let provider = Arc::new(ReplayProvider::new(vec![
+                calls(vec![call(
+                    "c1",
+                    "plan_update",
+                    r#"{"id":"1","status":"in_progress"}"#,
+                )]),
+                calls(vec![call(
+                    "c2",
+                    "plan_update",
+                    r#"{"id":"1","status":"in_progress"}"#,
+                )]),
+                text("done"),
+            ]));
+            let (tx, rx) = unbounded_channel();
+            let agent = Agent::new(provider, tools, AgentConfig::default(), tx).with_memory(memory);
+            agent.run(&mut Vec::new(), "go").await.unwrap();
+
+            let plans: Vec<Vec<PlanTask>> = drain(rx)
+                .into_iter()
+                .filter_map(|e| match e {
+                    EventKind::PlanChanged(p) => Some(p),
+                    _ => None,
+                })
+                .collect();
+            // The initial plan, then one change; the repeated identical update adds nothing.
+            assert_eq!(plans.len(), 2);
+            assert_eq!(plans[0][0].status, Status::Pending);
+            assert_eq!(plans[1][0].status, Status::InProgress);
+        }
+
+        #[tokio::test]
+        async fn without_memory_the_system_prompt_is_untouched() {
+            let tool = MockTool::new("t", "ok");
+            let (agent, provider, _rx) = setup(vec![text("hi")], &tool, 5);
+            agent.run(&mut Vec::new(), "go").await.unwrap();
+            assert_eq!(provider.requests()[0].messages[0].role, Role::User);
         }
     }
 }

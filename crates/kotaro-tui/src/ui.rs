@@ -17,21 +17,50 @@ pub fn render(frame: &mut Frame, app: &mut App) {
     let (rows, (cursor_row, cursor_col)) = layout_input(&app.input, app.cursor, input_width);
     let visible = rows.len().min(MAX_INPUT_ROWS);
 
-    let approval_lines = app
-        .approval
-        .as_ref()
-        .map(|r| approval_lines(r, usize::from(area.width.saturating_sub(2)).max(8)));
-    let bottom_height = match &approval_lines {
-        Some(lines) => lines.len() as u16 + 2,
+    let inner_width = usize::from(area.width.saturating_sub(2)).max(8);
+    // A modal (approval or question) takes over the input box.
+    let modal: Option<(&str, Color, Vec<Line<'static>>)> = if let Some(ask) = &app.ask {
+        Some((" question ", Color::Cyan, ask_lines(ask, inner_width)))
+    } else {
+        app.approval.as_ref().map(|r| {
+            (
+                " approval needed ",
+                Color::Yellow,
+                approval_lines(r, inner_width),
+            )
+        })
+    };
+    let bottom_height = match &modal {
+        Some((_, _, lines)) => lines.len() as u16 + 2,
         None => visible as u16 + 2,
     };
+    let plan_rows = plan_lines(app, inner_width);
+    let plan_height = if plan_rows.is_empty() {
+        0
+    } else {
+        plan_rows.len() as u16 + 2
+    };
 
-    let [feed_area, input_area, status_area] = Layout::vertical([
+    let [feed_area, plan_area, input_area, status_area] = Layout::vertical([
         Constraint::Min(1),
+        Constraint::Length(plan_height),
         Constraint::Length(bottom_height),
         Constraint::Length(1),
     ])
     .areas(area);
+
+    if plan_height > 0 {
+        let done = app.plan.iter().filter(|t| t.status.is_finished()).count();
+        frame.render_widget(
+            Paragraph::new(plan_rows).block(
+                Block::new()
+                    .borders(Borders::ALL)
+                    .border_style(Style::new().dim())
+                    .title(format!(" plan {done}/{} · Ctrl+T hide ", app.plan.len())),
+            ),
+            plan_area,
+        );
+    }
 
     let lines = feed_lines(app, usize::from(feed_area.width));
     let height = usize::from(feed_area.height);
@@ -40,13 +69,13 @@ pub fn render(frame: &mut Frame, app: &mut App) {
     let start = end.saturating_sub(height);
     frame.render_widget(Paragraph::new(lines[start..end].to_vec()), feed_area);
 
-    if let Some(lines) = approval_lines {
+    if let Some((title, color, lines)) = modal {
         frame.render_widget(
             Paragraph::new(lines).block(
                 Block::new()
                     .borders(Borders::ALL)
-                    .border_style(Style::new().fg(Color::Yellow))
-                    .title(" approval needed "),
+                    .border_style(Style::new().fg(color))
+                    .title(title),
             ),
             input_area,
         );
@@ -74,6 +103,99 @@ pub fn render(frame: &mut Frame, app: &mut App) {
     });
 
     frame.render_widget(Paragraph::new(status_line(app)), status_area);
+}
+
+const MAX_PLAN_ROWS: usize = 8;
+
+/// The plan, windowed around the current task when it does not fit.
+fn plan_lines(app: &App, width: usize) -> Vec<Line<'static>> {
+    use kotaro_memory::Status;
+    if !app.show_plan || app.plan.is_empty() {
+        return Vec::new();
+    }
+    let current = app
+        .plan
+        .iter()
+        .position(|t| t.status == Status::InProgress)
+        .or_else(|| app.plan.iter().position(|t| t.status == Status::Pending))
+        .unwrap_or(app.plan.len() - 1);
+    let start = (current + 1)
+        .saturating_sub(MAX_PLAN_ROWS / 2)
+        .min(app.plan.len().saturating_sub(MAX_PLAN_ROWS));
+    app.plan
+        .iter()
+        .skip(start)
+        .take(MAX_PLAN_ROWS)
+        .map(|t| {
+            let (mark, style) = match t.status {
+                Status::Pending => ("○", Style::new().dim()),
+                Status::InProgress => ("▶", Style::new().yellow().bold()),
+                Status::Done => ("✓", Style::new().green()),
+                Status::Blocked => ("!", Style::new().red()),
+                Status::Skipped => ("–", Style::new().dim()),
+            };
+            let indent = if t.id.contains('.') { "  " } else { "" };
+            Line::styled(
+                truncate(&format!("{indent}{mark} {} {}", t.id, t.title), width),
+                style,
+            )
+        })
+        .collect()
+}
+
+fn ask_lines(ask: &crate::ask::AskState, width: usize) -> Vec<Line<'static>> {
+    use kotaro_tools::ask::QuestionKind;
+    let q = ask.current();
+    let mut lines = vec![Line::from(vec![
+        Span::styled(
+            format!("({}/{}) ", ask.index + 1, ask.questions.len()),
+            Style::new().dim(),
+        ),
+        Span::styled(q.prompt.clone(), Style::new().bold()),
+    ])];
+    for (i, label) in ask.rows().iter().enumerate() {
+        let selected = i == ask.cursor && ask.typing.is_none();
+        let marker = if selected { "▸" } else { " " };
+        let check = match q.kind {
+            QuestionKind::Multi if i < q.options.len() => {
+                if ask.checked.get(i).copied().unwrap_or(false) {
+                    "[x] "
+                } else {
+                    "[ ] "
+                }
+            }
+            _ => "",
+        };
+        let mut text = format!("{marker} {}. {check}{label}", i + 1);
+        if let Some(o) = q.options.get(i) {
+            if o.recommended {
+                text.push_str("  (recommended)");
+            }
+            if let Some(d) = &o.description {
+                text.push_str(&format!(" — {d}"));
+            }
+        }
+        let style = if selected {
+            Style::new().cyan().bold()
+        } else {
+            Style::new()
+        };
+        lines.push(Line::styled(truncate(&text, width), style));
+    }
+    if let Some(buf) = &ask.typing {
+        lines.push(Line::from(vec![
+            Span::styled("> ", Style::new().cyan().bold()),
+            Span::raw(format!("{buf}▍")),
+        ]));
+    }
+    let hint = match (&ask.typing, q.kind) {
+        (Some(_), _) => "Enter confirm · Esc back",
+        (None, QuestionKind::Multi) => "↑↓ move · Space toggle · Enter confirm · Esc dismiss",
+        (None, QuestionKind::YesNo) => "y/n · ↑↓ + Enter · Esc dismiss",
+        _ => "↑↓ or 1-9 · Enter select · Esc dismiss",
+    };
+    lines.push(Line::styled(hint, Style::new().dim()));
+    lines
 }
 
 const MAX_APPROVAL_SUMMARY_ROWS: usize = 6;
@@ -628,5 +750,93 @@ mod tests {
             .collect();
         assert!(text.iter().any(|l| l.contains("24 more lines")), "{text:?}");
         assert!(lines.len() <= MAX_APPROVAL_SUMMARY_ROWS + 3);
+    }
+
+    fn plan(statuses: &[kotaro_memory::Status]) -> Vec<kotaro_memory::PlanTask> {
+        statuses
+            .iter()
+            .enumerate()
+            .map(|(i, s)| kotaro_memory::PlanTask {
+                id: (i + 1).to_string(),
+                title: format!("task {}", i + 1),
+                status: *s,
+                skill: None,
+                done_when: None,
+                note: None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn plan_panel_shows_progress_and_can_be_hidden() {
+        use kotaro_memory::Status::*;
+        let mut a = app();
+        a.apply_event(&EventKind::PlanChanged(plan(&[Done, InProgress, Pending])));
+        let s = screen(&mut a, 70, 16);
+        assert!(
+            s.contains("plan 1/3")
+                && s.contains("✓ 1 task 1")
+                && s.contains("▶ 2 task 2")
+                && s.contains("○ 3 task 3"),
+            "{s}"
+        );
+        a.show_plan = false;
+        assert!(!screen(&mut a, 70, 16).contains("task 2"));
+    }
+
+    #[test]
+    fn long_plans_are_windowed_around_the_current_task() {
+        use kotaro_memory::Status::*;
+        let mut statuses = vec![Done; 20];
+        statuses[15] = InProgress;
+        statuses.extend([Pending; 5]);
+        let mut a = app();
+        a.apply_event(&EventKind::PlanChanged(plan(&statuses)));
+        let rows = plan_lines(&a, 60);
+        assert_eq!(rows.len(), MAX_PLAN_ROWS);
+        let text: String = rows
+            .iter()
+            .map(|l| {
+                l.spans
+                    .iter()
+                    .map(|s| s.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("▶ 16 task 16"), "{text}");
+        assert!(!text.contains("task 1\n"));
+    }
+
+    #[test]
+    fn question_modal_lists_options_with_recommendation() {
+        use kotaro_tools::ask::{Choice, Question, QuestionKind};
+        let mut a = app();
+        a.request_answers(vec![Question {
+            prompt: "Which target?".into(),
+            kind: QuestionKind::Single,
+            options: vec![
+                Choice {
+                    label: "app.example.com".into(),
+                    description: Some("web".into()),
+                    recommended: false,
+                },
+                Choice {
+                    label: "api.example.com".into(),
+                    description: None,
+                    recommended: true,
+                },
+            ],
+        }]);
+        let s = screen(&mut a, 80, 16);
+        for needle in [
+            "question",
+            "(1/1) Which target?",
+            "1. app.example.com — web",
+            "▸ 2. api.example.com  (recommended)",
+            "3. Other…",
+        ] {
+            assert!(s.contains(needle), "missing {needle:?}\n{s}");
+        }
     }
 }

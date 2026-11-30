@@ -6,7 +6,10 @@ use anyhow::{Context, Result};
 use clap::{Args, Parser, Subcommand};
 use kotaro_core::{Agent, AgentConfig, AllowAll, Approver, DenyAll, EventKind, Gate};
 use kotaro_llm::{OpenAiCompat, OpenAiConfig};
+use kotaro_memory::Memory;
 use kotaro_security::{Journal, Redactor, load_policy};
+use kotaro_tools::ask::{AskUser, Asker, AutoAnswer, NoUser};
+use kotaro_tools::planning::{MemoryAdd, MemorySearch, PlanAdd, PlanSet, PlanUpdate};
 use kotaro_tools::{Registry, builtin};
 use kotaro_tui::TuiConfig;
 use tokio::sync::mpsc::unbounded_channel;
@@ -62,6 +65,9 @@ enum Command {
         /// Approve every action the policy would ask about. Deny rules and scope still apply.
         #[arg(long)]
         yes: bool,
+        /// Answer `ask_user` questions with the recommended options instead of failing them.
+        #[arg(long)]
+        auto_answer: bool,
     },
 }
 
@@ -79,7 +85,10 @@ fn global_config_dir() -> Option<PathBuf> {
 }
 
 /// Loads policy and scope, opens the journal and registers the built-in tools.
-fn secure_setup(approver: Arc<dyn Approver>) -> Result<(Registry, Gate)> {
+fn secure_setup(
+    approver: Arc<dyn Approver>,
+    asker: Arc<dyn Asker>,
+) -> Result<(Registry, Gate, Arc<Memory>)> {
     let root = std::env::current_dir().context("cannot determine the working directory")?;
     let project_dir = root.join(".kotaro");
     let policy = Arc::new(
@@ -92,7 +101,20 @@ fn secure_setup(approver: Arc<dyn Approver>) -> Result<(Registry, Gate)> {
     );
     let mut tools = Registry::new();
     builtin::register_all(&mut tools, &builtin::Workspace::new(root, policy.clone()));
-    Ok((tools, Gate::new(policy, approver).with_journal(journal)))
+    let memory = Arc::new(
+        Memory::open(project_dir.join("memory.db")).context("cannot open project memory")?,
+    );
+    tools.register(PlanSet(memory.clone()));
+    tools.register(PlanUpdate(memory.clone()));
+    tools.register(PlanAdd(memory.clone()));
+    tools.register(MemoryAdd::new(memory.clone(), "main", "task-1"));
+    tools.register(MemorySearch(memory.clone()));
+    tools.register(AskUser::new(asker));
+    Ok((
+        tools,
+        Gate::new(policy, approver).with_journal(journal),
+        memory,
+    ))
 }
 
 #[tokio::main]
@@ -118,22 +140,45 @@ async fn main() -> Result<()> {
     match cli.command {
         None => {
             let (approver, approvals) = kotaro_tui::approval_channel();
-            let (tools, gate) = secure_setup(Arc::new(approver))?;
-            let agent = Agent::new(provider, tools, config, tx).with_gate(gate);
+            let (asker, questions) = kotaro_tui::question_channel();
+            let (tools, gate, memory) = secure_setup(Arc::new(approver), Arc::new(asker))?;
+            let agent = Agent::new(provider, tools, config, tx)
+                .with_gate(gate)
+                .with_memory(memory);
             let tui = TuiConfig {
                 model,
                 context_window: m.context_window,
             };
-            kotaro_tui::run(agent, rx, approvals, tui).await?;
+            kotaro_tui::run(
+                agent,
+                rx,
+                kotaro_tui::Channels {
+                    approvals,
+                    questions,
+                },
+                tui,
+            )
+            .await?;
         }
-        Some(Command::Run { task, yes }) => {
+        Some(Command::Run {
+            task,
+            yes,
+            auto_answer,
+        }) => {
             let approver: Arc<dyn Approver> = if yes {
                 Arc::new(AllowAll)
             } else {
                 Arc::new(DenyAll)
             };
-            let (tools, gate) = secure_setup(approver)?;
-            let agent = Agent::new(provider, tools, config, tx).with_gate(gate);
+            let asker: Arc<dyn Asker> = if auto_answer {
+                Arc::new(AutoAnswer)
+            } else {
+                Arc::new(NoUser)
+            };
+            let (tools, gate, memory) = secure_setup(approver, asker)?;
+            let agent = Agent::new(provider, tools, config, tx)
+                .with_gate(gate)
+                .with_memory(memory);
             let printer = tokio::spawn(async move {
                 while let Some(event) = rx.recv().await {
                     match event.kind {

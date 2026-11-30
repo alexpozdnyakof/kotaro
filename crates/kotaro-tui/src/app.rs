@@ -1,4 +1,8 @@
 use kotaro_core::{ApprovalRequest, EventKind};
+use kotaro_memory::PlanTask;
+use kotaro_tools::ask::Question;
+
+use crate::ask::{AskOutcome, AskState};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 const PAGE: usize = 10;
@@ -37,6 +41,8 @@ pub enum Action {
     Quit,
     /// Answer to the pending approval request.
     Decide(bool),
+    /// Answers to the pending questions, or `None` if the user declined.
+    Answer(Option<Vec<String>>),
 }
 
 pub struct App {
@@ -50,6 +56,10 @@ pub struct App {
     pub expand_tools: bool,
     /// An action waiting for the user to approve or reject it.
     pub approval: Option<ApprovalRequest>,
+    /// Questions from `ask_user` waiting for answers.
+    pub ask: Option<AskState>,
+    pub plan: Vec<PlanTask>,
+    pub show_plan: bool,
     pub used_tokens: u64,
     pub window: u64,
     pub model: String,
@@ -68,6 +78,9 @@ impl App {
             running: false,
             expand_tools: false,
             approval: None,
+            ask: None,
+            plan: Vec::new(),
+            show_plan: true,
             used_tokens: 0,
             window,
             model,
@@ -137,6 +150,7 @@ impl App {
                     });
                 }
             }
+            EventKind::PlanChanged(plan) => self.plan = plan.clone(),
             EventKind::ContextStats { used_tokens } => self.used_tokens = *used_tokens,
             EventKind::Finished { .. } => self.close_streaming(),
         }
@@ -205,8 +219,14 @@ impl App {
         }
     }
 
+    pub fn request_answers(&mut self, questions: Vec<Question>) {
+        self.ask = Some(AskState::new(questions));
+        self.scroll_back = 0;
+    }
+
     pub fn interrupted(&mut self) {
         self.approval = None;
+        self.ask = None;
         self.running = false;
         self.close_streaming();
         self.feed.push(Entry::Notice("interrupted".into()));
@@ -217,6 +237,29 @@ impl App {
             return None;
         }
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        if let Some(ask) = &mut self.ask {
+            return match ask.on_key(key) {
+                AskOutcome::Pending => None,
+                AskOutcome::Interrupt => Some(Action::Interrupt),
+                AskOutcome::Cancelled => {
+                    self.ask = None;
+                    self.feed.push(Entry::Notice("question dismissed".into()));
+                    Some(Action::Answer(None))
+                }
+                AskOutcome::Done(answers) => {
+                    let ask = self.ask.take().expect("checked above");
+                    let summary = ask
+                        .questions
+                        .iter()
+                        .zip(&answers)
+                        .map(|(q, a)| format!("{} → {a}", q.prompt))
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    self.feed.push(Entry::Notice(summary));
+                    Some(Action::Answer(Some(answers)))
+                }
+            };
+        }
         // While an action waits for approval the keyboard answers only that question.
         if self.approval.is_some() {
             return match key.code {
@@ -240,6 +283,7 @@ impl App {
             KeyCode::Char('d') if ctrl && self.input.is_empty() => return Some(Action::Quit),
             KeyCode::Esc if self.running => return Some(Action::Interrupt),
             KeyCode::Char('o') if ctrl => self.expand_tools = !self.expand_tools,
+            KeyCode::Char('t') if ctrl => self.show_plan = !self.show_plan,
             KeyCode::Char('j') if ctrl => self.insert('\n'),
             KeyCode::Char('u') if ctrl => {
                 self.input.clear();

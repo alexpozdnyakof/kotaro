@@ -2,6 +2,7 @@
 //! presses; `ui` only renders it. The event loop here wires both to the agent.
 
 mod app;
+mod ask;
 mod ui;
 
 use std::io;
@@ -11,6 +12,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use kotaro_core::{Agent, AgentEvent, ApprovalRequest, Approver};
 use kotaro_llm::Message;
+use kotaro_tools::ask::{Asker, Question};
 use ratatui::DefaultTerminal;
 use ratatui::crossterm::event::{self, Event};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
@@ -18,6 +20,7 @@ use tokio::sync::{Mutex, oneshot};
 use tokio::task::JoinHandle;
 
 pub use app::{Action, App, Entry, ToolOutcome};
+pub use ask::{AskOutcome, AskState};
 
 #[derive(Debug, Clone)]
 pub struct TuiConfig {
@@ -55,15 +58,45 @@ impl Approver for ChannelApprover {
     }
 }
 
+/// Questions from `ask_user` together with the way back to the agent.
+pub struct PendingQuestions {
+    pub questions: Vec<Question>,
+    pub reply: oneshot::Sender<Option<Vec<String>>>,
+}
+
+pub struct ChannelAsker {
+    tx: UnboundedSender<PendingQuestions>,
+}
+
+pub fn question_channel() -> (ChannelAsker, UnboundedReceiver<PendingQuestions>) {
+    let (tx, rx) = unbounded_channel();
+    (ChannelAsker { tx }, rx)
+}
+
+#[async_trait]
+impl Asker for ChannelAsker {
+    async fn ask(&self, questions: Vec<Question>) -> Option<Vec<String>> {
+        let (reply, answer) = oneshot::channel();
+        self.tx.send(PendingQuestions { questions, reply }).ok()?;
+        answer.await.ok().flatten()
+    }
+}
+
+/// The receiving ends the event loop listens on.
+pub struct Channels {
+    pub approvals: UnboundedReceiver<PendingApproval>,
+    pub questions: UnboundedReceiver<PendingQuestions>,
+}
+
 /// Runs the TUI until the user quits. Takes over the terminal and always restores it.
 pub async fn run(
     agent: Agent,
     events: UnboundedReceiver<AgentEvent>,
-    approvals: UnboundedReceiver<PendingApproval>,
+    channels: Channels,
     config: TuiConfig,
 ) -> io::Result<()> {
     let mut terminal = ratatui::init();
-    let result = event_loop(&mut terminal, Arc::new(agent), events, approvals, config).await;
+    let result = event_loop(&mut terminal, Arc::new(agent), events, channels, config).await;
     ratatui::restore();
     result
 }
@@ -72,10 +105,15 @@ async fn event_loop(
     terminal: &mut DefaultTerminal,
     agent: Arc<Agent>,
     mut events: UnboundedReceiver<AgentEvent>,
-    mut approvals: UnboundedReceiver<PendingApproval>,
+    channels: Channels,
     config: TuiConfig,
 ) -> io::Result<()> {
+    let Channels {
+        mut approvals,
+        mut questions,
+    } = channels;
     let mut reply: Option<oneshot::Sender<bool>> = None;
+    let mut answer_reply: Option<oneshot::Sender<Option<Vec<String>>>> = None;
     let mut app = App::new(config.model, config.context_window);
     let history = Arc::new(Mutex::new(Vec::<Message>::new()));
     let (key_tx, mut key_rx) = unbounded_channel();
@@ -104,8 +142,14 @@ async fn event_loop(
                             let _ = reply.send(approved);
                         }
                     }
+                    Some(Action::Answer(answers)) => {
+                        if let Some(reply) = answer_reply.take() {
+                            let _ = reply.send(answers);
+                        }
+                    }
                     Some(Action::Interrupt) => {
                         reply = None;
+                        answer_reply = None;
                         if let Some((handle, start_len)) = turn.take() {
                             handle.abort();
                             // Pick up what the agent managed to emit before it was cut off.
@@ -118,6 +162,10 @@ async fn event_loop(
                     }
                     None => {}
                 }
+            }
+            Some(pending) = questions.recv() => {
+                app.request_answers(pending.questions);
+                answer_reply = Some(pending.reply);
             }
             Some(pending) = approvals.recv() => {
                 app.request_approval(pending.request);
@@ -270,5 +318,33 @@ mod tests {
         let (approver, rx) = approval_channel();
         drop(rx);
         assert!(!approver.approve(request()).await);
+    }
+
+    #[tokio::test]
+    async fn channel_asker_returns_answers_or_none() {
+        use kotaro_tools::ask::{Question, QuestionKind};
+        let q = vec![Question {
+            prompt: "p".into(),
+            kind: QuestionKind::Text,
+            options: vec![],
+        }];
+
+        let (asker, mut rx) = question_channel();
+        let qs = q.clone();
+        let waiting = tokio::spawn(async move { asker.ask(qs).await });
+        let pending = rx.recv().await.unwrap();
+        assert_eq!(pending.questions, q);
+        pending.reply.send(Some(vec!["x".into()])).unwrap();
+        assert_eq!(waiting.await.unwrap(), Some(vec!["x".to_string()]));
+
+        let (asker, mut rx) = question_channel();
+        let qs = q.clone();
+        let waiting = tokio::spawn(async move { asker.ask(qs).await });
+        drop(rx.recv().await.unwrap());
+        assert_eq!(waiting.await.unwrap(), None);
+
+        let (asker, rx) = question_channel();
+        drop(rx);
+        assert_eq!(asker.ask(q).await, None);
     }
 }

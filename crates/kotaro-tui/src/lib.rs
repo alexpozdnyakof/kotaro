@@ -10,6 +10,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use kotaro_core::session::{self, Record, SessionLog};
 use kotaro_core::{Agent, AgentEvent, ApprovalRequest, Approver};
 use kotaro_llm::Message;
 use kotaro_tools::ask::{Asker, Question};
@@ -22,11 +23,15 @@ use tokio::task::JoinHandle;
 pub use app::{Action, App, Entry, ToolOutcome};
 pub use ask::{AskOutcome, AskState};
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct TuiConfig {
     /// Shown in the status line.
     pub model: String,
     pub context_window: u64,
+    /// Where this session is recorded.
+    pub session: Option<Arc<SessionLog>>,
+    /// Records of a session being resumed; shown in the feed and used as the history.
+    pub resume: Vec<Record>,
 }
 
 /// An approval request together with the way back to the agent waiting on it.
@@ -115,7 +120,12 @@ async fn event_loop(
     let mut reply: Option<oneshot::Sender<bool>> = None;
     let mut answer_reply: Option<oneshot::Sender<Option<Vec<String>>>> = None;
     let mut app = App::new(config.model, config.context_window);
+    let log = config.session;
     let history = Arc::new(Mutex::new(Vec::<Message>::new()));
+    if !config.resume.is_empty() {
+        app.replay(&config.resume);
+        *history.lock().await = session::last_history(&config.resume);
+    }
     let (key_tx, mut key_rx) = unbounded_channel();
     let (done_tx, mut done_rx) = unbounded_channel::<Result<(), String>>();
     spawn_input_thread(key_tx);
@@ -133,6 +143,9 @@ async fn event_loop(
                 match app.on_key(key) {
                     Some(Action::Quit) => break,
                     Some(Action::Submit(text)) => {
+                        if let Some(log) = &log {
+                            log.user(&text);
+                        }
                         let start_len = history.lock().await.len();
                         turn = Some((spawn_turn(&agent, &history, text, &done_tx), start_len));
                     }
@@ -153,10 +166,13 @@ async fn event_loop(
                         if let Some((handle, start_len)) = turn.take() {
                             handle.abort();
                             // Pick up what the agent managed to emit before it was cut off.
-                            drain_events(&mut app, &mut events);
+                            drain_events(&mut app, &mut events, log.as_deref());
                             // An aborted turn can leave tool calls without results, which
                             // servers reject, so drop the whole turn from the history.
                             history.lock().await.truncate(start_len);
+                            if let Some(log) = &log {
+                                log.snapshot(&history.lock().await);
+                            }
                             app.interrupted();
                         }
                     }
@@ -171,10 +187,18 @@ async fn event_loop(
                 app.request_approval(pending.request);
                 reply = Some(pending.reply);
             }
-            Some(e) = events.recv() => app.apply_event(&e.kind),
+            Some(e) = events.recv() => {
+                if let Some(log) = &log {
+                    log.event(&e);
+                }
+                app.apply_event(&e.kind);
+            }
             Some(result) = done_rx.recv() => {
                 turn = None;
-                complete_turn(&mut app, &mut events, result);
+                complete_turn(&mut app, &mut events, result, log.as_deref());
+                if let Some(log) = &log {
+                    log.snapshot(&history.lock().await);
+                }
             }
             else => break,
         }
@@ -182,8 +206,15 @@ async fn event_loop(
     Ok(())
 }
 
-fn drain_events(app: &mut App, events: &mut UnboundedReceiver<AgentEvent>) {
+fn drain_events(
+    app: &mut App,
+    events: &mut UnboundedReceiver<AgentEvent>,
+    log: Option<&SessionLog>,
+) {
     while let Ok(e) = events.try_recv() {
+        if let Some(log) = log {
+            log.event(&e);
+        }
         app.apply_event(&e.kind);
     }
 }
@@ -195,8 +226,9 @@ fn complete_turn(
     app: &mut App,
     events: &mut UnboundedReceiver<AgentEvent>,
     result: Result<(), String>,
+    log: Option<&SessionLog>,
 ) {
-    drain_events(app, events);
+    drain_events(app, events, log);
     app.finish_turn(result);
 }
 
@@ -268,7 +300,7 @@ mod tests {
         // The first delta was handled before the result won the race.
         app.apply_event(&rx.try_recv().unwrap().kind);
 
-        complete_turn(&mut app, &mut rx, Ok(()));
+        complete_turn(&mut app, &mut rx, Ok(()), None);
 
         assert_eq!(
             app.feed,

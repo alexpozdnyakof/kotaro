@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use clap::{Args, Parser, Subcommand};
+use kotaro_core::session::{self, Record, SessionLog};
 use kotaro_core::{Agent, AgentConfig, AllowAll, Approver, DenyAll, EventKind, Gate};
 use kotaro_llm::{OpenAiCompat, OpenAiConfig};
 use kotaro_memory::Memory;
@@ -60,10 +61,17 @@ struct ModelArgs {
     aux_model: Option<String>,
     #[arg(long, global = true)]
     system: Option<String>,
+    /// Continue a recorded session: `latest`, or an id (or its prefix) from `kotaro sessions`.
+    #[arg(long, global = true, value_name = "ID")]
+    resume: Option<String>,
 }
 
 #[derive(Subcommand)]
 enum Command {
+    /// List recorded sessions of this project.
+    Sessions,
+    /// Check the integrity of the action journal.
+    Journal,
     /// Run a task headlessly and print the result.
     Run {
         task: String,
@@ -109,7 +117,10 @@ async fn secure_setup(
             .context("cannot open the journal")?,
     );
     let mut tools = Registry::new();
-    builtin::register_all(&mut tools, &builtin::Workspace::new(root.clone(), policy.clone()));
+    builtin::register_all(
+        &mut tools,
+        &builtin::Workspace::new(root.clone(), policy.clone()),
+    );
     let memory = Arc::new(
         Memory::open(project_dir.join("memory.db")).context("cannot open project memory")?,
     );
@@ -156,6 +167,47 @@ async fn secure_setup(
     ))
 }
 
+fn print_sessions(dir: &std::path::Path) -> Result<()> {
+    let all = kotaro_core::session::list(dir);
+    if all.is_empty() {
+        println!("no sessions yet");
+    }
+    for s in all {
+        println!("{}  {:>3} turns  {}  {}", s.id, s.turns, s.model, s.title);
+    }
+    Ok(())
+}
+
+fn verify_journal_cmd() -> Result<()> {
+    let path = std::env::current_dir()?
+        .join(".kotaro")
+        .join("journal.jsonl");
+    if !path.exists() {
+        println!("no journal yet");
+        return Ok(());
+    }
+    let n = kotaro_security::verify_journal(&path)
+        .with_context(|| format!("{} is damaged", path.display()))?;
+    println!("journal ok: {n} entries, chain intact");
+    Ok(())
+}
+
+/// Opens the session to record into: a fresh one, or the one being resumed.
+fn open_session(
+    dir: &std::path::Path,
+    resume: Option<&str>,
+    model: &str,
+) -> Result<(Arc<SessionLog>, Vec<Record>)> {
+    match resume {
+        Some(which) => {
+            let path = session::resolve(dir, which).map_err(anyhow::Error::msg)?;
+            let records = session::load(&path).context("cannot read the session")?;
+            Ok((Arc::new(SessionLog::reopen(&path)?), records))
+        }
+        None => Ok((Arc::new(SessionLog::create(dir, model)?), Vec::new())),
+    }
+}
+
 fn append_section(prompt: &mut String, section: &str) {
     if !section.is_empty() {
         prompt.push_str("\n\n");
@@ -166,6 +218,15 @@ fn append_section(prompt: &mut String, section: &str) {
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
+    let sessions_dir = std::env::current_dir()
+        .context("cannot determine the working directory")?
+        .join(".kotaro")
+        .join("sessions");
+    match &cli.command {
+        Some(Command::Sessions) => return print_sessions(&sessions_dir),
+        Some(Command::Journal) => return verify_journal_cmd(),
+        _ => {}
+    }
     let m = cli.model;
     let model = m.model.context("--model (or KOTARO_MODEL) is required")?;
 
@@ -199,6 +260,9 @@ async fn main() -> Result<()> {
     };
 
     match cli.command {
+        Some(Command::Sessions | Command::Journal) => {
+            unreachable!("handled before the model is needed")
+        }
         None => {
             let (approver, approvals) = kotaro_tui::approval_channel();
             let (asker, questions) = kotaro_tui::question_channel();
@@ -211,9 +275,12 @@ async fn main() -> Result<()> {
                 Some(aux) => agent.with_aux(aux),
                 None => agent,
             };
+            let (log, resume) = open_session(&sessions_dir, m.resume.as_deref(), &model)?;
             let tui = TuiConfig {
                 model,
                 context_window: m.context_window,
+                session: Some(log),
+                resume,
             };
             kotaro_tui::run(
                 agent,
@@ -249,8 +316,13 @@ async fn main() -> Result<()> {
                 Some(aux) => agent.with_aux(aux),
                 None => agent,
             };
+            let (log, resume) = open_session(&sessions_dir, m.resume.as_deref(), &model)?;
+            let mut history = session::last_history(&resume);
+            log.user(&task);
+            let printer_log = log.clone();
             let printer = tokio::spawn(async move {
                 while let Some(event) = rx.recv().await {
+                    printer_log.event(&event);
                     match event.kind {
                         EventKind::AssistantDelta(t) => {
                             // Ignore write errors: a closed pipe (`| head`) is not a failure.
@@ -276,7 +348,8 @@ async fn main() -> Result<()> {
                     }
                 }
             });
-            let result = agent.run(&mut Vec::new(), &task).await;
+            let result = agent.run(&mut history, &task).await;
+            log.snapshot(&history);
             drop(agent);
             printer.await?;
             result?;
@@ -304,6 +377,11 @@ mod tests {
         assert_eq!(b.model.model.as_deref(), Some("m"));
         let c = Cli::try_parse_from(["kotaro", "run", "t", "--yes"]).unwrap();
         assert!(matches!(c.command, Some(Command::Run { yes: true, .. })));
+        // Listing sessions and verifying the journal must work without a model.
+        assert!(Cli::try_parse_from(["kotaro", "sessions"]).is_ok());
+        assert!(Cli::try_parse_from(["kotaro", "journal"]).is_ok());
+        let r = Cli::try_parse_from(["kotaro", "--resume", "latest", "run", "t"]).unwrap();
+        assert_eq!(r.model.resume.as_deref(), Some("latest"));
         assert!(
             Cli::try_parse_from(["kotaro", "--model", "m"])
                 .unwrap()

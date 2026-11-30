@@ -4,6 +4,7 @@ mod agent;
 mod context;
 mod events;
 mod gate;
+pub mod session;
 
 pub use agent::{Agent, AgentConfig, AgentError};
 pub use context::ContextConfig;

@@ -1,13 +1,13 @@
 /// Every event carries the agent and task it belongs to, even though v1 has a single agent,
 /// so that memory, journal and frontends never need a schema change for multi-agent runs.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct AgentEvent {
     pub agent_id: String,
     pub task_id: String,
     pub kind: EventKind,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum EventKind {
     /// Model reasoning, streamed live; not part of history.
     ThinkingDelta(String),

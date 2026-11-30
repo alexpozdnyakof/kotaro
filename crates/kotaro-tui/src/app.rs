@@ -1,3 +1,4 @@
+use kotaro_core::session::Record;
 use kotaro_core::{ApprovalRequest, EventKind};
 use kotaro_memory::PlanTask;
 use kotaro_tools::ask::Question;
@@ -211,6 +212,19 @@ impl App {
         if let Err(e) = result {
             self.feed.push(Entry::Error(e));
         }
+    }
+
+    /// Rebuilds the feed from a recorded session so earlier steps can be scrolled through.
+    pub fn replay(&mut self, records: &[Record]) {
+        for record in records {
+            match record {
+                Record::User { text } => self.feed.push(Entry::User(text.clone())),
+                Record::Event(e) => self.apply_event(&e.kind),
+                Record::Meta { .. } | Record::History { .. } => {}
+            }
+        }
+        self.close_streaming();
+        self.feed.push(Entry::Notice("session resumed".into()));
     }
 
     pub fn request_approval(&mut self, request: ApprovalRequest) {
@@ -615,5 +629,56 @@ mod tests {
         a.request_approval(request());
         a.interrupted();
         assert!(a.approval.is_none());
+    }
+
+    #[test]
+    fn replay_rebuilds_the_feed_from_a_recorded_session() {
+        use kotaro_core::AgentEvent;
+        let ev = |kind| {
+            Record::Event(AgentEvent {
+                agent_id: "main".into(),
+                task_id: "t".into(),
+                kind,
+            })
+        };
+        let records = vec![
+            Record::Meta {
+                model: "m".into(),
+                started_ms: 1,
+            },
+            Record::User {
+                text: "scan it".into(),
+            },
+            ev(EventKind::ToolCall {
+                call_id: "c1".into(),
+                name: "run".into(),
+                arguments: "{}".into(),
+            }),
+            ev(EventKind::ToolResult {
+                call_id: "c1".into(),
+                name: "run".into(),
+                output: "ok".into(),
+                is_error: false,
+            }),
+            ev(EventKind::AssistantMessage("All clear.".into())),
+            ev(EventKind::Finished { steps: 2 }),
+            Record::History { messages: vec![] },
+        ];
+        let mut a = app();
+        a.replay(&records);
+        assert_eq!(a.feed[0], Entry::User("scan it".into()));
+        assert!(matches!(&a.feed[1], Entry::Tool { outcome: Some(o), .. } if o.output == "ok"));
+        assert_eq!(
+            a.feed[2],
+            Entry::Assistant {
+                text: "All clear.".into(),
+                streaming: false
+            }
+        );
+        assert_eq!(
+            a.feed.last(),
+            Some(&Entry::Notice("session resumed".into()))
+        );
+        assert!(!a.running);
     }
 }

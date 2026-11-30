@@ -9,6 +9,7 @@ async-trait.workspace = true
 kotaro-llm.workspace = true
 kotaro-memory.workspace = true
 kotaro-security.workspace = true
+serde.workspace = true
 kotaro-tools.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

@@ -184,6 +184,7 @@ pub struct MemoryAdd {
     memory: Arc<Memory>,
     agent_id: String,
     task_id: String,
+    pause_on_findings: bool,
 }
 
 impl MemoryAdd {
@@ -196,7 +197,14 @@ impl MemoryAdd {
             memory,
             agent_id: agent_id.into(),
             task_id: task_id.into(),
+            pause_on_findings: false,
         }
+    }
+
+    /// Ask the user before a finding is recorded (the `pause_on_findings` setting).
+    pub fn pause_on_findings(mut self, on: bool) -> Self {
+        self.pause_on_findings = on;
+        self
     }
 }
 
@@ -227,7 +235,22 @@ impl Tool for MemoryAdd {
         false
     }
 
-    fn assess(&self, _: &Value) -> Assessment {
+    fn assess(&self, args: &Value) -> Assessment {
+        if self.pause_on_findings && args["kind"].as_str() == Some("finding") {
+            let field = |k: &str| args[k].as_str().unwrap_or("?");
+            let mut a = Assessment::new(
+                Class::Active,
+                format!(
+                    "finding [{}] {} ({})\n{}",
+                    field("severity"),
+                    field("title"),
+                    field("target"),
+                    field("description")
+                ),
+            );
+            a.note = Some("a finding was found; confirm before it is recorded".into());
+            return a;
+        }
         Assessment::new(Class::Read, "memory_add")
     }
 
@@ -426,6 +449,24 @@ mod tests {
         assert_eq!(
             policy().decide(&PlanUpdate(m.clone()).assess(&json!({}))),
             Decision::Allow
+        );
+    }
+
+    #[test]
+    fn findings_pause_for_confirmation_only_when_enabled() {
+        let finding = json!({"kind": "finding", "title": "XSS", "severity": "high", "target": "a.com", "description": "reflected"});
+        let note = json!({"kind": "note", "text": "x"});
+        let off = MemoryAdd::new(mem(), "a", "t");
+        assert_eq!(policy().decide(&off.assess(&finding)), Decision::Allow);
+
+        let on = MemoryAdd::new(mem(), "a", "t").pause_on_findings(true);
+        let a = on.assess(&finding);
+        assert!(matches!(policy().decide(&a), Decision::Ask { .. }));
+        assert!(a.summary.contains("[high] XSS (a.com)") && a.summary.contains("reflected"));
+        assert_eq!(
+            policy().decide(&on.assess(&note)),
+            Decision::Allow,
+            "only findings pause"
         );
     }
 

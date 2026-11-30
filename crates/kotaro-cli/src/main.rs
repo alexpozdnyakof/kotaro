@@ -147,7 +147,10 @@ async fn secure_setup(
     tools.register(PlanSet(memory.clone()));
     tools.register(PlanUpdate(memory.clone()));
     tools.register(PlanAdd(memory.clone()));
-    tools.register(MemoryAdd::new(memory.clone(), "main", "task-1"));
+    tools.register(
+        MemoryAdd::new(memory.clone(), "main", "task-1")
+            .pause_on_findings(policy.pause_on_findings()),
+    );
     tools.register(MemorySearch(memory.clone()));
     tools.register(AskUser::new(asker));
 

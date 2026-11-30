@@ -24,6 +24,8 @@ pub struct PermissionsFile {
     pub mode: Option<Mode>,
     /// Let `auto` mode write files inside the project without asking.
     pub workspace_writes: Option<bool>,
+    /// Stop and ask the user whenever the agent records a finding.
+    pub pause_on_findings: Option<bool>,
     /// Patterns that are refused outright.
     #[serde(default)]
     pub deny: Vec<String>,
@@ -42,6 +44,7 @@ impl PermissionsFile {
     pub fn over(mut self, base: PermissionsFile) -> PermissionsFile {
         self.mode = self.mode.or(base.mode);
         self.workspace_writes = self.workspace_writes.or(base.workspace_writes);
+        self.pause_on_findings = self.pause_on_findings.or(base.pause_on_findings);
         self.deny.extend(base.deny);
         self.read.extend(base.read);
         self.recon.extend(base.recon);
@@ -93,6 +96,7 @@ pub enum Decision {
 pub struct Policy {
     mode: Mode,
     workspace_writes: bool,
+    pause_on_findings: bool,
     scope: Option<Scope>,
     user: Rules,
     builtin: Rules,
@@ -108,6 +112,7 @@ impl Policy {
     pub fn new(file: PermissionsFile, scope: Option<Scope>) -> Self {
         let mode = file.mode.unwrap_or_default();
         let workspace_writes = file.workspace_writes.unwrap_or(true);
+        let pause_on_findings = file.pause_on_findings.unwrap_or(false);
         let mut user = Rules {
             deny: file.deny.iter().map(|p| Pattern::new(p)).collect(),
             ..Rules::default()
@@ -124,6 +129,7 @@ impl Policy {
         Self {
             mode,
             workspace_writes,
+            pause_on_findings,
             scope,
             user,
             builtin: builtin_rules(),
@@ -153,6 +159,10 @@ impl Policy {
             )
             || name.ends_with(".pem")
             || name.ends_with(".p12")
+    }
+
+    pub fn pause_on_findings(&self) -> bool {
+        self.pause_on_findings
     }
 
     pub fn mode(&self) -> Mode {
@@ -870,6 +880,18 @@ mod tests {
             assert!(matches!(p.decide(&a), Decision::Ask { .. }), "{cmd}");
         }
         assert_eq!(p.assess_command("cat README.md").class, Class::Read);
+    }
+
+    #[test]
+    fn pause_on_findings_is_off_by_default_and_merges() {
+        assert!(!Policy::new(PermissionsFile::default(), None).pause_on_findings());
+        let on = PermissionsFile {
+            pause_on_findings: Some(true),
+            ..Default::default()
+        };
+        assert!(Policy::new(on.clone(), None).pause_on_findings());
+        let merged = PermissionsFile::default().over(on);
+        assert_eq!(merged.pause_on_findings, Some(true));
     }
 
     #[test]

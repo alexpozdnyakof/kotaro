@@ -7,6 +7,7 @@ use kotaro_llm::{
 use kotaro_tools::Registry;
 use tokio::sync::mpsc::UnboundedSender;
 
+use crate::gate::{CallContext, Gate, Verdict};
 use crate::{AgentEvent, EventKind};
 
 #[derive(Debug, Clone)]
@@ -44,6 +45,7 @@ pub struct Agent {
     tools: Registry,
     config: AgentConfig,
     events: UnboundedSender<AgentEvent>,
+    gate: Option<Gate>,
 }
 
 impl Agent {
@@ -58,7 +60,15 @@ impl Agent {
             tools,
             config,
             events,
+            gate: None,
         }
+    }
+
+    /// Puts every tool call behind the policy, approvals and the journal. Without a gate,
+    /// tools run unchecked: only tests and trusted embedders should do that.
+    pub fn with_gate(mut self, gate: Gate) -> Self {
+        self.gate = Some(gate);
+        self
     }
 
     fn emit(&self, kind: EventKind) {
@@ -155,10 +165,37 @@ impl Agent {
                 );
             }
         };
-        match tool.call(args).await {
+        let assessment = tool.assess(&args);
+        let ctx = CallContext {
+            agent_id: &self.config.agent_id,
+            task_id: &self.config.task_id,
+            call_id: &call.id,
+            tool: &call.name,
+        };
+        let decision = match &self.gate {
+            None => "allowed",
+            Some(gate) => match gate.check(&ctx, &assessment).await {
+                Verdict::Run { decision } => decision,
+                Verdict::Blocked { message } => return (message, true),
+            },
+        };
+        // Intent is journaled before the action runs; if that fails the action does not run.
+        if let Some(gate) = &self.gate
+            && let Err(e) = gate.record(&ctx, &assessment, "intent", decision, None)
+        {
+            return (format!("refused: the journal is not writable ({e})"), true);
+        }
+        let result = tool.call(args).await;
+        let (output, is_error) = match result {
             Ok(out) => (out, false),
             Err(e) => (e.to_string(), true),
+        };
+        if let Some(gate) = &self.gate {
+            let summary: String = output.chars().take(300).collect();
+            let result = format!("{}: {summary}", if is_error { "error" } else { "ok" });
+            let _ = gate.record(&ctx, &assessment, "result", decision, Some(result));
         }
+        (output, is_error)
     }
 }
 
@@ -363,5 +400,148 @@ mod tests {
         assert_eq!(sent[0].role, Role::System);
         assert_eq!(history[0].role, Role::User);
         drop(tool);
+    }
+
+    mod gated {
+        use std::sync::Mutex;
+
+        use async_trait::async_trait;
+        use kotaro_security::{Class, Journal, PermissionsFile, Policy, Redactor, Scope};
+
+        use crate::gate::{AllowAll, ApprovalRequest, Approver, DenyAll};
+
+        use super::*;
+
+        struct Recording(Mutex<Vec<ApprovalRequest>>, bool);
+
+        #[async_trait]
+        impl Approver for Recording {
+            async fn approve(&self, request: ApprovalRequest) -> bool {
+                self.0.lock().unwrap().push(request);
+                self.1
+            }
+        }
+
+        fn gate(approver: Arc<dyn Approver>) -> Gate {
+            let scope = Scope {
+                domains: vec!["example.com".into()],
+                ..Default::default()
+            };
+            Gate::new(
+                Arc::new(Policy::new(PermissionsFile::default(), Some(scope))),
+                approver,
+            )
+        }
+
+        async fn run_once(tool: &MockTool, gate: Gate) -> (String, Vec<EventKind>) {
+            let script = vec![calls(vec![call("c1", "t", "{}")]), text("done")];
+            let (agent, _, rx) = setup(script, tool, 5);
+            let agent = agent.with_gate(gate);
+            let mut history = Vec::new();
+            agent.run(&mut history, "go").await.unwrap();
+            (history[2].content.clone(), drain(rx))
+        }
+
+        #[tokio::test]
+        async fn read_calls_run_without_asking() {
+            let tool = MockTool::new("t", "ok").with_class(Class::Read);
+            let approver = Arc::new(Recording(Mutex::default(), false));
+            let (out, _) = run_once(&tool, gate(approver.clone())).await;
+            assert_eq!(out, "ok");
+            assert!(approver.0.lock().unwrap().is_empty());
+        }
+
+        #[tokio::test]
+        async fn active_calls_wait_for_approval_and_run_when_approved() {
+            let tool = MockTool::new("t", "ok").with_class(Class::Active);
+            let approver = Arc::new(Recording(Mutex::default(), true));
+            let (out, _) = run_once(&tool, gate(approver.clone())).await;
+            assert_eq!(out, "ok");
+            let seen = approver.0.lock().unwrap();
+            assert_eq!(seen.len(), 1);
+            assert_eq!(
+                (seen[0].call_id.as_str(), seen[0].tool.as_str()),
+                ("c1", "t")
+            );
+            assert_eq!(seen[0].class, Class::Active);
+        }
+
+        #[tokio::test]
+        async fn rejected_calls_do_not_run_and_the_model_is_told() {
+            let tool = MockTool::new("t", "ok").with_class(Class::Destructive);
+            let (out, events) = run_once(&tool, gate(Arc::new(DenyAll))).await;
+            assert!(tool.calls().is_empty(), "a rejected tool must never run");
+            assert!(out.contains("rejected"), "{out}");
+            assert!(
+                events
+                    .iter()
+                    .any(|e| matches!(e, EventKind::ToolResult { is_error: true, .. }))
+            );
+        }
+
+        #[tokio::test]
+        async fn without_a_gate_tools_run_unchecked() {
+            let tool = MockTool::new("t", "ok").with_class(Class::Destructive);
+            let script = vec![calls(vec![call("c1", "t", "{}")]), text("done")];
+            let (agent, _, _rx) = setup(script, &tool, 5);
+            agent.run(&mut Vec::new(), "go").await.unwrap();
+            assert_eq!(tool.calls().len(), 1);
+        }
+
+        #[tokio::test]
+        async fn journal_records_intent_and_result_but_not_plain_reads() {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("journal.jsonl");
+            let journal = Arc::new(Journal::open(&path, Redactor::default()).unwrap());
+
+            let read = MockTool::new("t", "ok").with_class(Class::Read);
+            run_once(
+                &read,
+                gate(Arc::new(AllowAll)).with_journal(journal.clone()),
+            )
+            .await;
+            assert!(std::fs::read_to_string(&path).unwrap().is_empty());
+
+            let active = MockTool::new("t", "ok").with_class(Class::Active);
+            run_once(
+                &active,
+                gate(Arc::new(AllowAll)).with_journal(journal.clone()),
+            )
+            .await;
+            let text = std::fs::read_to_string(&path).unwrap();
+            let kinds: Vec<&str> = text
+                .lines()
+                .map(|l| {
+                    if l.contains("\"kind\":\"intent\"") {
+                        "intent"
+                    } else {
+                        "result"
+                    }
+                })
+                .collect();
+            assert_eq!(kinds, vec!["intent", "result"], "{text}");
+            assert!(text.contains("\"decision\":\"approved\""));
+            assert_eq!(kotaro_security::verify_journal(&path).unwrap(), 2);
+        }
+
+        #[tokio::test]
+        async fn rejections_are_journaled() {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("journal.jsonl");
+            let journal = Arc::new(Journal::open(&path, Redactor::default()).unwrap());
+            let tool = MockTool::new("t", "ok").with_class(Class::Active);
+            run_once(&tool, gate(Arc::new(DenyAll)).with_journal(journal)).await;
+            let text = std::fs::read_to_string(&path).unwrap();
+            assert!(text.contains("\"decision\":\"rejected\""), "{text}");
+        }
+
+        #[tokio::test]
+        async fn an_unwritable_journal_blocks_the_action() {
+            let journal = Arc::new(Journal::unwritable());
+            let tool = MockTool::new("t", "ok").with_class(Class::Active);
+            let (out, _) = run_once(&tool, gate(Arc::new(AllowAll)).with_journal(journal)).await;
+            assert!(tool.calls().is_empty(), "no journal, no action");
+            assert!(out.contains("journal"), "{out}");
+        }
     }
 }

@@ -94,6 +94,21 @@ impl Journal {
         })
     }
 
+    /// A journal whose writes always fail. For testing fail-closed behaviour in other crates.
+    #[doc(hidden)]
+    pub fn unwritable() -> Self {
+        let file = File::open("/dev/null").expect("/dev/null exists");
+        Self {
+            path: PathBuf::from("/dev/null"),
+            state: Mutex::new(State {
+                file,
+                seq: 0,
+                prev: GENESIS.to_string(),
+            }),
+            redactor: Redactor::default(),
+        }
+    }
+
     pub fn path(&self) -> &Path {
         &self.path
     }

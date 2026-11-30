@@ -2,9 +2,11 @@
 
 pub mod ask;
 pub mod builtin;
+pub mod mcp;
 mod mock;
 pub mod planning;
 mod registry;
+pub mod skills;
 
 pub use mock::MockTool;
 pub use registry::{Registry, Tool, ToolError};

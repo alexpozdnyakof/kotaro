@@ -9,7 +9,9 @@ use kotaro_llm::{OpenAiCompat, OpenAiConfig};
 use kotaro_memory::Memory;
 use kotaro_security::{Journal, Redactor, load_policy};
 use kotaro_tools::ask::{AskUser, Asker, AutoAnswer, NoUser};
+use kotaro_tools::mcp::{McpServers, load_config as load_mcp_config};
 use kotaro_tools::planning::{MemoryAdd, MemorySearch, PlanAdd, PlanSet, PlanUpdate};
+use kotaro_tools::skills::{SkillSet, SkillTool};
 use kotaro_tools::{Registry, builtin};
 use kotaro_tui::TuiConfig;
 use tokio::sync::mpsc::unbounded_channel;
@@ -88,9 +90,13 @@ fn global_config_dir() -> Option<PathBuf> {
 }
 
 /// Loads policy and scope, opens the journal and registers the built-in tools.
-fn secure_setup(
+///
+/// Skills and MCP servers are added too, and their names are appended to the system prompt in
+/// `config`.
+async fn secure_setup(
     approver: Arc<dyn Approver>,
     asker: Arc<dyn Asker>,
+    config: &mut AgentConfig,
 ) -> Result<(Registry, Gate, Arc<Memory>)> {
     let root = std::env::current_dir().context("cannot determine the working directory")?;
     let project_dir = root.join(".kotaro");
@@ -103,7 +109,7 @@ fn secure_setup(
             .context("cannot open the journal")?,
     );
     let mut tools = Registry::new();
-    builtin::register_all(&mut tools, &builtin::Workspace::new(root, policy.clone()));
+    builtin::register_all(&mut tools, &builtin::Workspace::new(root.clone(), policy.clone()));
     let memory = Arc::new(
         Memory::open(project_dir.join("memory.db")).context("cannot open project memory")?,
     );
@@ -113,11 +119,48 @@ fn secure_setup(
     tools.register(MemoryAdd::new(memory.clone(), "main", "task-1"));
     tools.register(MemorySearch(memory.clone()));
     tools.register(AskUser::new(asker));
+
+    let global = global_config_dir();
+    let mut skill_roots = vec![
+        project_dir.join("skills"),
+        root.join(".claude").join("skills"),
+    ];
+    if let Some(g) = &global {
+        skill_roots.push(g.join("skills"));
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        skill_roots.push(PathBuf::from(home).join(".claude").join("skills"));
+    }
+    let skills = Arc::new(SkillSet::load(&skill_roots));
+    for problem in &skills.problems {
+        eprintln!("kotaro: skill: {problem}");
+    }
+    if !skills.is_empty() {
+        tools.register(SkillTool(skills.clone()));
+        append_section(&mut config.system_prompt, &skills.prompt_section());
+    }
+
+    let mcp_config =
+        load_mcp_config(global.as_deref(), Some(&project_dir)).context("invalid mcp.yaml")?;
+    let (servers, problems) = McpServers::connect(&mcp_config).await;
+    for problem in &problems {
+        eprintln!("kotaro: {problem}");
+    }
+    servers.register(&mut tools);
+    append_section(&mut config.system_prompt, &servers.prompt_section());
+
     Ok((
         tools,
         Gate::new(policy, approver).with_journal(journal),
         memory,
     ))
+}
+
+fn append_section(prompt: &mut String, section: &str) {
+    if !section.is_empty() {
+        prompt.push_str("\n\n");
+        prompt.push_str(section.trim_end());
+    }
 }
 
 #[tokio::main]
@@ -142,7 +185,7 @@ async fn main() -> Result<()> {
     let artifacts = std::env::current_dir()
         .ok()
         .map(|d| d.join(".kotaro").join("artifacts"));
-    let config = AgentConfig {
+    let mut config = AgentConfig {
         system_prompt: m
             .system
             .unwrap_or_else(|| DEFAULT_SYSTEM_PROMPT.to_string()),
@@ -159,7 +202,8 @@ async fn main() -> Result<()> {
         None => {
             let (approver, approvals) = kotaro_tui::approval_channel();
             let (asker, questions) = kotaro_tui::question_channel();
-            let (tools, gate, memory) = secure_setup(Arc::new(approver), Arc::new(asker))?;
+            let (tools, gate, memory) =
+                secure_setup(Arc::new(approver), Arc::new(asker), &mut config).await?;
             let agent = Agent::new(provider, tools, config, tx)
                 .with_gate(gate)
                 .with_memory(memory);
@@ -197,7 +241,7 @@ async fn main() -> Result<()> {
             } else {
                 Arc::new(NoUser)
             };
-            let (tools, gate, memory) = secure_setup(approver, asker)?;
+            let (tools, gate, memory) = secure_setup(approver, asker, &mut config).await?;
             let agent = Agent::new(provider, tools, config, tx)
                 .with_gate(gate)
                 .with_memory(memory);

@@ -5,8 +5,8 @@ mod error;
 mod openai;
 mod provider;
 mod replay;
-pub mod toolcall;
 pub mod tokens;
+pub mod toolcall;
 mod types;
 
 pub use error::LlmError;

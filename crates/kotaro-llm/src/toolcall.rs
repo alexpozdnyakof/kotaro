@@ -20,7 +20,9 @@ pub fn parse_arguments(raw: &str) -> Result<Value, String> {
 }
 
 fn strip_fences(s: &str) -> &str {
-    let Some(rest) = s.strip_prefix("```") else { return s };
+    let Some(rest) = s.strip_prefix("```") else {
+        return s;
+    };
     let rest = rest.strip_prefix("json").unwrap_or(rest);
     rest.trim().strip_suffix("```").unwrap_or(rest).trim()
 }
@@ -91,7 +93,11 @@ fn parse_text_call(body: &str, n: usize) -> Option<ToolCall> {
         Some(other) => other.to_string(),
         None => "{}".to_string(),
     };
-    Some(ToolCall { id: format!("text_call_{n}"), name, arguments: args })
+    Some(ToolCall {
+        id: format!("text_call_{n}"),
+        name,
+        arguments: args,
+    })
 }
 
 #[cfg(test)]
@@ -127,7 +133,10 @@ mod tests {
         assert_eq!(text, "Checking.");
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].name, "ls");
-        assert_eq!(parse_arguments(&calls[0].arguments).unwrap(), json!({"path":"."}));
+        assert_eq!(
+            parse_arguments(&calls[0].arguments).unwrap(),
+            json!({"path":"."})
+        );
     }
 
     #[test]
@@ -135,7 +144,10 @@ mod tests {
         let t = "<tool_call>{\"name\":\"a\"}</tool_call><tool_call>{\"name\":\"b\"}</tool_call>";
         let (text, calls) = extract_text_calls(t);
         assert!(text.is_empty());
-        assert_eq!(calls.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["a", "b"]);
+        assert_eq!(
+            calls.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(),
+            ["a", "b"]
+        );
         assert_ne!(calls[0].id, calls[1].id);
     }
 

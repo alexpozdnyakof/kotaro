@@ -1,7 +1,8 @@
 use std::sync::Arc;
 
 use kotaro_llm::{
-    ChatRequest, CompletionBuilder, LlmError, LlmProvider, Message, ToolCall, tokens, toolcall,
+    ChatRequest, CompletionBuilder, LlmError, LlmProvider, Message, StreamEvent, ToolCall, tokens,
+    toolcall,
 };
 use kotaro_tools::Registry;
 use tokio::sync::mpsc::UnboundedSender;
@@ -52,7 +53,12 @@ impl Agent {
         config: AgentConfig,
         events: UnboundedSender<AgentEvent>,
     ) -> Self {
-        Self { provider, tools, config, events }
+        Self {
+            provider,
+            tools,
+            config,
+            events,
+        }
     }
 
     fn emit(&self, kind: EventKind) {
@@ -79,7 +85,9 @@ impl Agent {
                 messages.push(Message::system(&self.config.system_prompt));
             }
             messages.extend(history.iter().cloned());
-            self.emit(EventKind::ContextStats { used_tokens: tokens::estimate_messages(&messages) });
+            self.emit(EventKind::ContextStats {
+                used_tokens: tokens::estimate_messages(&messages),
+            });
 
             let stream = self
                 .provider
@@ -89,8 +97,10 @@ impl Agent {
                     temperature: self.config.temperature,
                 })
                 .await?;
-            let completion = CompletionBuilder::collect(stream, |t| {
-                self.emit(EventKind::AssistantDelta(t.to_string()))
+            let completion = CompletionBuilder::collect(stream, |event| match event {
+                StreamEvent::TextDelta(t) => self.emit(EventKind::AssistantDelta(t.clone())),
+                StreamEvent::ReasoningDelta(t) => self.emit(EventKind::ThinkingDelta(t.clone())),
+                _ => {}
             })
             .await?;
 
@@ -138,7 +148,12 @@ impl Agent {
         };
         let args = match toolcall::parse_arguments(&call.arguments) {
             Ok(v) => v,
-            Err(e) => return (format!("invalid arguments JSON: {e}. Send a valid JSON object."), true),
+            Err(e) => {
+                return (
+                    format!("invalid arguments JSON: {e}. Send a valid JSON object."),
+                    true,
+                );
+            }
         };
         match tool.call(args).await {
             Ok(out) => (out, false),
@@ -157,15 +172,25 @@ mod tests {
     use super::*;
 
     fn call(id: &str, name: &str, args: &str) -> ToolCall {
-        ToolCall { id: id.into(), name: name.into(), arguments: args.into() }
+        ToolCall {
+            id: id.into(),
+            name: name.into(),
+            arguments: args.into(),
+        }
     }
 
     fn text(t: &str) -> Completion {
-        Completion { text: t.into(), ..Default::default() }
+        Completion {
+            text: t.into(),
+            ..Default::default()
+        }
     }
 
     fn calls(c: Vec<ToolCall>) -> Completion {
-        Completion { tool_calls: c, ..Default::default() }
+        Completion {
+            tool_calls: c,
+            ..Default::default()
+        }
     }
 
     fn setup(
@@ -177,8 +202,15 @@ mod tests {
         let mut tools = Registry::new();
         tools.register(tool.clone());
         let (tx, rx) = unbounded_channel();
-        let config = AgentConfig { max_steps, ..Default::default() };
-        (Agent::new(provider.clone(), tools, config, tx), provider, rx)
+        let config = AgentConfig {
+            max_steps,
+            ..Default::default()
+        };
+        (
+            Agent::new(provider.clone(), tools, config, tx),
+            provider,
+            rx,
+        )
     }
 
     fn drain(mut rx: UnboundedReceiver<AgentEvent>) -> Vec<EventKind> {
@@ -206,7 +238,10 @@ mod tests {
         assert_eq!(history[2].content, "pong");
         let second = &provider.requests()[1];
         assert_eq!(second.messages.last().unwrap().content, "pong");
-        assert!(matches!(drain(rx).last(), Some(EventKind::Finished { steps: 2 })));
+        assert!(matches!(
+            drain(rx).last(),
+            Some(EventKind::Finished { steps: 2 })
+        ));
     }
 
     #[tokio::test]
@@ -219,8 +254,19 @@ mod tests {
         agent.run(&mut history, "go").await.unwrap();
 
         assert!(tool.calls().is_empty());
-        assert!(provider.requests()[1].messages.last().unwrap().content.contains("invalid arguments"));
-        assert!(drain(rx).iter().any(|k| matches!(k, EventKind::ToolResult { is_error: true, .. })));
+        assert!(
+            provider.requests()[1]
+                .messages
+                .last()
+                .unwrap()
+                .content
+                .contains("invalid arguments")
+        );
+        assert!(
+            drain(rx)
+                .iter()
+                .any(|k| matches!(k, EventKind::ToolResult { is_error: true, .. }))
+        );
     }
 
     #[tokio::test]
@@ -259,7 +305,9 @@ mod tests {
     async fn falls_back_to_tool_calls_embedded_in_text() {
         let tool = MockTool::new("echo", "pong");
         let script = vec![
-            text("Let me check.\n<tool_call>{\"name\":\"echo\",\"arguments\":{\"a\":2}}</tool_call>"),
+            text(
+                "Let me check.\n<tool_call>{\"name\":\"echo\",\"arguments\":{\"a\":2}}</tool_call>",
+            ),
             text("done"),
         ];
         let (agent, _, _rx) = setup(script, &tool, 5);
@@ -302,7 +350,10 @@ mod tests {
         let tool = MockTool::new("echo", "pong");
         let provider = Arc::new(ReplayProvider::new([text("hi")]));
         let (tx, _rx) = unbounded_channel();
-        let config = AgentConfig { system_prompt: "be brief".into(), ..Default::default() };
+        let config = AgentConfig {
+            system_prompt: "be brief".into(),
+            ..Default::default()
+        };
         let agent = Agent::new(provider.clone(), Registry::new(), config, tx);
         let mut history = Vec::new();
 

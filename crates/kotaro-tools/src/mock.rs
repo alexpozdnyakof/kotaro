@@ -16,11 +16,19 @@ pub struct MockTool {
 
 impl MockTool {
     pub fn new(name: impl Into<String>, response: impl Into<String>) -> Self {
-        Self { name: name.into(), response: Ok(response.into()), calls: Arc::default() }
+        Self {
+            name: name.into(),
+            response: Ok(response.into()),
+            calls: Arc::default(),
+        }
     }
 
     pub fn failing(name: impl Into<String>, error: impl Into<String>) -> Self {
-        Self { name: name.into(), response: Err(error.into()), calls: Arc::default() }
+        Self {
+            name: name.into(),
+            response: Err(error.into()),
+            calls: Arc::default(),
+        }
     }
 
     pub fn calls(&self) -> Vec<Value> {

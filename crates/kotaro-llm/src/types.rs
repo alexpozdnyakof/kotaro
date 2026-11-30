@@ -43,15 +43,26 @@ impl Message {
     }
 
     pub fn assistant(content: impl Into<String>, tool_calls: Vec<ToolCall>) -> Self {
-        Self { tool_calls, ..Self::plain(Role::Assistant, content) }
+        Self {
+            tool_calls,
+            ..Self::plain(Role::Assistant, content)
+        }
     }
 
     pub fn tool_result(call_id: impl Into<String>, content: impl Into<String>) -> Self {
-        Self { tool_call_id: Some(call_id.into()), ..Self::plain(Role::Tool, content) }
+        Self {
+            tool_call_id: Some(call_id.into()),
+            ..Self::plain(Role::Tool, content)
+        }
     }
 
     fn plain(role: Role, content: impl Into<String>) -> Self {
-        Self { role, content: content.into(), tool_calls: Vec::new(), tool_call_id: None }
+        Self {
+            role,
+            content: content.into(),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+        }
     }
 }
 
@@ -79,13 +90,19 @@ pub struct Usage {
 #[derive(Debug, Clone, PartialEq)]
 pub enum StreamEvent {
     TextDelta(String),
+    /// Model "thinking" streamed separately from the answer. Shown to the user, never stored
+    /// in history.
+    ReasoningDelta(String),
     ToolCallDelta {
         index: usize,
         id: Option<String>,
         name: Option<String>,
         arguments: String,
     },
-    Done { usage: Option<Usage>, finish_reason: Option<String> },
+    Done {
+        usage: Option<Usage>,
+        finish_reason: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -117,7 +134,13 @@ impl CompletionBuilder {
     pub fn push(&mut self, event: StreamEvent) {
         match event {
             StreamEvent::TextDelta(t) => self.text.push_str(&t),
-            StreamEvent::ToolCallDelta { index, id, name, arguments } => {
+            StreamEvent::ReasoningDelta(_) => {}
+            StreamEvent::ToolCallDelta {
+                index,
+                id,
+                name,
+                arguments,
+            } => {
                 let slot = self.slot_for(index, id.as_deref());
                 let call = &mut self.calls[slot];
                 if call.id.is_none() {
@@ -128,7 +151,10 @@ impl CompletionBuilder {
                 }
                 call.arguments.push_str(&arguments);
             }
-            StreamEvent::Done { usage, finish_reason } => {
+            StreamEvent::Done {
+                usage,
+                finish_reason,
+            } => {
                 self.usage = usage.or(self.usage);
                 self.finish_reason = finish_reason.or(self.finish_reason.take());
             }
@@ -168,10 +194,10 @@ impl CompletionBuilder {
         }
     }
 
-    /// Drains a stream, calling `on_text` for each text delta as it arrives.
+    /// Drains a stream, calling `on_event` for every event as it arrives.
     pub async fn collect<S>(
         mut stream: S,
-        mut on_text: impl FnMut(&str),
+        mut on_event: impl FnMut(&StreamEvent),
     ) -> Result<Completion, LlmError>
     where
         S: Stream<Item = Result<StreamEvent, LlmError>> + Unpin,
@@ -179,9 +205,7 @@ impl CompletionBuilder {
         let mut builder = Self::default();
         while let Some(event) = stream.next().await {
             let event = event?;
-            if let StreamEvent::TextDelta(t) = &event {
-                on_text(t);
-            }
+            on_event(&event);
             builder.push(event);
         }
         Ok(builder.finish())
@@ -191,6 +215,24 @@ impl CompletionBuilder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn reasoning_is_reported_but_not_part_of_the_completion() {
+        let events = vec![
+            Ok(StreamEvent::ReasoningDelta("think".into())),
+            Ok(StreamEvent::TextDelta("answer".into())),
+            Ok(StreamEvent::Done {
+                usage: None,
+                finish_reason: None,
+            }),
+        ];
+        let mut seen = Vec::new();
+        let c = CompletionBuilder::collect(futures::stream::iter(events), |e| seen.push(e.clone()))
+            .await
+            .unwrap();
+        assert_eq!(c.text, "answer");
+        assert!(seen.contains(&StreamEvent::ReasoningDelta("think".into())));
+    }
 
     fn delta(index: usize, id: Option<&str>, name: Option<&str>, args: &str) -> StreamEvent {
         StreamEvent::ToolCallDelta {

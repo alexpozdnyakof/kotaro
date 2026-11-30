@@ -10,7 +10,11 @@ use kotaro_tui::TuiConfig;
 use tokio::sync::mpsc::unbounded_channel;
 
 #[derive(Parser)]
-#[command(name = "kotaro", version, about = "Local AI agent for security research")]
+#[command(
+    name = "kotaro",
+    version,
+    about = "Local AI agent for security research"
+)]
 struct Cli {
     #[command(flatten)]
     model: ModelArgs,
@@ -22,7 +26,12 @@ struct Cli {
 #[derive(Args)]
 struct ModelArgs {
     /// OpenAI-compatible endpoint, including the /v1 prefix.
-    #[arg(long, global = true, env = "KOTARO_BASE_URL", default_value = "http://127.0.0.1:11434/v1")]
+    #[arg(
+        long,
+        global = true,
+        env = "KOTARO_BASE_URL",
+        default_value = "http://127.0.0.1:11434/v1"
+    )]
     base_url: String,
     /// Model name sent to the server (required; clap forbids required global args).
     #[arg(long, global = true, env = "KOTARO_MODEL")]
@@ -30,7 +39,12 @@ struct ModelArgs {
     #[arg(long, global = true, env = "KOTARO_API_KEY")]
     api_key: Option<String>,
     /// Context window of the model, used for the usage indicator.
-    #[arg(long, global = true, env = "KOTARO_CONTEXT_WINDOW", default_value_t = 32_768)]
+    #[arg(
+        long,
+        global = true,
+        env = "KOTARO_CONTEXT_WINDOW",
+        default_value_t = 32_768
+    )]
     context_window: u64,
     #[arg(long, global = true, default_value_t = 20)]
     max_steps: usize,
@@ -65,7 +79,10 @@ async fn main() -> Result<()> {
 
     match cli.command {
         None => {
-            let tui = TuiConfig { model, context_window: m.context_window };
+            let tui = TuiConfig {
+                model,
+                context_window: m.context_window,
+            };
             kotaro_tui::run(agent, rx, tui).await?;
         }
         Some(Command::Run { task }) => {
@@ -78,11 +95,16 @@ async fn main() -> Result<()> {
                             let _ = out.write_all(t.as_bytes());
                             let _ = out.flush();
                         }
-                        EventKind::ToolCall { name, arguments, .. } => {
+                        EventKind::ToolCall {
+                            name, arguments, ..
+                        } => {
                             eprintln!("\n[tool] {name} {arguments}")
                         }
                         EventKind::ToolResult { name, is_error, .. } => {
-                            eprintln!("[tool result] {name}{}", if is_error { " (error)" } else { "" })
+                            eprintln!(
+                                "[tool result] {name}{}",
+                                if is_error { " (error)" } else { "" }
+                            )
                         }
                         EventKind::Finished { .. } => {
                             let _ = writeln!(std::io::stdout());
@@ -117,6 +139,11 @@ mod tests {
         let b = Cli::try_parse_from(["kotaro", "run", "task", "--model", "m"]).unwrap();
         assert_eq!(a.model.model.as_deref(), Some("m"));
         assert_eq!(b.model.model.as_deref(), Some("m"));
-        assert!(Cli::try_parse_from(["kotaro", "--model", "m"]).unwrap().command.is_none());
+        assert!(
+            Cli::try_parse_from(["kotaro", "--model", "m"])
+                .unwrap()
+                .command
+                .is_none()
+        );
     }
 }

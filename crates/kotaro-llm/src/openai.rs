@@ -2,9 +2,7 @@ use async_trait::async_trait;
 use futures::StreamExt;
 use serde_json::{Value, json};
 
-use crate::{
-    ChatRequest, EventStream, LlmError, LlmProvider, Message, Role, StreamEvent, Usage,
-};
+use crate::{ChatRequest, EventStream, LlmError, LlmProvider, Message, Role, StreamEvent, Usage};
 
 #[derive(Debug, Clone)]
 pub struct OpenAiConfig {
@@ -22,7 +20,10 @@ pub struct OpenAiCompat {
 
 impl OpenAiCompat {
     pub fn new(config: OpenAiConfig) -> Self {
-        Self { config, http: reqwest::Client::new() }
+        Self {
+            config,
+            http: reqwest::Client::new(),
+        }
     }
 
     fn body(&self, req: &ChatRequest) -> Value {
@@ -99,6 +100,14 @@ pub(crate) fn parse_chunk(data: &str) -> Result<ParsedChunk, LlmError> {
     out.finish_reason = choice["finish_reason"].as_str().map(String::from);
 
     let delta = &choice["delta"];
+    // llama-server / DeepSeek use `reasoning_content`, Ollama uses `reasoning`.
+    let reasoning = ["reasoning_content", "reasoning"]
+        .iter()
+        .find_map(|k| delta[*k].as_str().filter(|t| !t.is_empty()));
+    if let Some(text) = reasoning {
+        out.events
+            .push(StreamEvent::ReasoningDelta(text.to_string()));
+    }
     if let Some(text) = delta["content"].as_str().filter(|t| !t.is_empty()) {
         out.events.push(StreamEvent::TextDelta(text.to_string()));
     }
@@ -106,9 +115,18 @@ pub(crate) fn parse_chunk(data: &str) -> Result<ParsedChunk, LlmError> {
         for call in calls {
             out.events.push(StreamEvent::ToolCallDelta {
                 index: call["index"].as_u64().unwrap_or(0) as usize,
-                id: call["id"].as_str().filter(|s| !s.is_empty()).map(String::from),
-                name: call["function"]["name"].as_str().filter(|s| !s.is_empty()).map(String::from),
-                arguments: call["function"]["arguments"].as_str().unwrap_or("").to_string(),
+                id: call["id"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(String::from),
+                name: call["function"]["name"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(String::from),
+                arguments: call["function"]["arguments"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_string(),
             });
         }
     }
@@ -118,7 +136,10 @@ pub(crate) fn parse_chunk(data: &str) -> Result<ParsedChunk, LlmError> {
 #[async_trait]
 impl LlmProvider for OpenAiCompat {
     async fn stream_chat(&self, req: ChatRequest) -> Result<EventStream, LlmError> {
-        let url = format!("{}/chat/completions", self.config.base_url.trim_end_matches('/'));
+        let url = format!(
+            "{}/chat/completions",
+            self.config.base_url.trim_end_matches('/')
+        );
         let mut request = self.http.post(url).json(&self.body(&req));
         if let Some(key) = &self.config.api_key {
             request = request.bearer_auth(key);
@@ -127,7 +148,10 @@ impl LlmProvider for OpenAiCompat {
         let status = response.status();
         if !status.is_success() {
             let body = response.text().await.unwrap_or_default();
-            return Err(LlmError::Status { status: status.as_u16(), body });
+            return Err(LlmError::Status {
+                status: status.as_u16(),
+                body,
+            });
         }
 
         let mut bytes = response.bytes_stream();
@@ -176,6 +200,20 @@ mod tests {
     }
 
     #[test]
+    fn parses_reasoning_from_both_field_names() {
+        for field in ["reasoning_content", "reasoning"] {
+            let data =
+                format!(r#"{{"choices":[{{"delta":{{"{field}":"hmm"}},"finish_reason":null}}]}}"#);
+            let p = parse_chunk(&data).unwrap();
+            assert_eq!(
+                p.events,
+                vec![StreamEvent::ReasoningDelta("hmm".into())],
+                "{field}"
+            );
+        }
+    }
+
+    #[test]
     fn parses_tool_call_delta_and_finish() {
         let p = parse_chunk(
             r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"ls","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}"#,
@@ -197,7 +235,13 @@ mod tests {
     fn parses_trailing_usage_chunk_without_choices() {
         let p = parse_chunk(r#"{"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":3}}"#)
             .unwrap();
-        assert_eq!(p.usage, Some(Usage { prompt_tokens: 10, completion_tokens: 3 }));
+        assert_eq!(
+            p.usage,
+            Some(Usage {
+                prompt_tokens: 10,
+                completion_tokens: 3
+            })
+        );
     }
 
     #[test]
@@ -207,7 +251,11 @@ mod tests {
 
     #[test]
     fn serializes_assistant_tool_calls_and_tool_results() {
-        let call = ToolCall { id: "c1".into(), name: "ls".into(), arguments: "{}".into() };
+        let call = ToolCall {
+            id: "c1".into(),
+            name: "ls".into(),
+            arguments: "{}".into(),
+        };
         let a = wire_message(&Message::assistant("", vec![call]));
         assert_eq!(a["content"], Value::Null);
         assert_eq!(a["tool_calls"][0]["function"]["name"], "ls");

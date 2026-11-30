@@ -12,8 +12,20 @@ pub struct ToolOutcome {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Entry {
     User(String),
-    Assistant { text: String, streaming: bool },
-    Tool { call_id: String, name: String, arguments: String, outcome: Option<ToolOutcome> },
+    Thinking {
+        text: String,
+        streaming: bool,
+    },
+    Assistant {
+        text: String,
+        streaming: bool,
+    },
+    Tool {
+        call_id: String,
+        name: String,
+        arguments: String,
+        outcome: Option<ToolOutcome>,
+    },
     Error(String),
     Notice(String),
 }
@@ -62,12 +74,35 @@ impl App {
 
     pub fn apply_event(&mut self, kind: &EventKind) {
         match kind {
+            EventKind::ThinkingDelta(t) => match self.feed.last_mut() {
+                Some(Entry::Thinking {
+                    text,
+                    streaming: true,
+                }) => text.push_str(t),
+                _ => self.feed.push(Entry::Thinking {
+                    text: t.clone(),
+                    streaming: true,
+                }),
+            },
             EventKind::AssistantDelta(t) => match self.feed.last_mut() {
-                Some(Entry::Assistant { text, streaming: true }) => text.push_str(t),
-                _ => self.feed.push(Entry::Assistant { text: t.clone(), streaming: true }),
+                Some(Entry::Assistant {
+                    text,
+                    streaming: true,
+                }) => text.push_str(t),
+                _ => {
+                    self.close_streaming();
+                    self.feed.push(Entry::Assistant {
+                        text: t.clone(),
+                        streaming: true,
+                    });
+                }
             },
             EventKind::AssistantMessage(t) => self.finish_assistant(t),
-            EventKind::ToolCall { call_id, name, arguments } => {
+            EventKind::ToolCall {
+                call_id,
+                name,
+                arguments,
+            } => {
                 self.close_streaming();
                 self.feed.push(Entry::Tool {
                     call_id: call_id.clone(),
@@ -76,13 +111,25 @@ impl App {
                     outcome: None,
                 });
             }
-            EventKind::ToolResult { call_id, output, is_error, .. } => {
+            EventKind::ToolResult {
+                call_id,
+                output,
+                is_error,
+                ..
+            } => {
                 let slot = self.feed.iter_mut().rev().find_map(|e| match e {
-                    Entry::Tool { call_id: id, outcome, .. } if id == call_id => Some(outcome),
+                    Entry::Tool {
+                        call_id: id,
+                        outcome,
+                        ..
+                    } if id == call_id => Some(outcome),
                     _ => None,
                 });
                 if let Some(outcome) = slot {
-                    *outcome = Some(ToolOutcome { output: output.clone(), is_error: *is_error });
+                    *outcome = Some(ToolOutcome {
+                        output: output.clone(),
+                        is_error: *is_error,
+                    });
                 }
             }
             EventKind::ContextStats { used_tokens } => self.used_tokens = *used_tokens,
@@ -93,7 +140,13 @@ impl App {
     /// The final text replaces whatever was streamed, because the agent may have stripped
     /// embedded tool-call blocks from it. Empty final text removes the streamed entry.
     fn finish_assistant(&mut self, final_text: &str) {
-        let streaming_last = matches!(self.feed.last(), Some(Entry::Assistant { streaming: true, .. }));
+        let streaming_last = matches!(
+            self.feed.last(),
+            Some(Entry::Assistant {
+                streaming: true,
+                ..
+            })
+        );
         match (streaming_last, final_text.is_empty()) {
             (true, true) => {
                 self.feed.pop();
@@ -104,15 +157,18 @@ impl App {
                     *streaming = false;
                 }
             }
-            (false, false) => self
-                .feed
-                .push(Entry::Assistant { text: final_text.to_string(), streaming: false }),
+            (false, false) => self.feed.push(Entry::Assistant {
+                text: final_text.to_string(),
+                streaming: false,
+            }),
             (false, true) => {}
         }
     }
 
     fn close_streaming(&mut self) {
-        if let Some(Entry::Assistant { streaming, .. }) = self.feed.last_mut() {
+        if let Some(Entry::Assistant { streaming, .. } | Entry::Thinking { streaming, .. }) =
+            self.feed.last_mut()
+        {
             *streaming = false;
         }
     }
@@ -147,7 +203,11 @@ impl App {
 
         match key.code {
             KeyCode::Char('c') if ctrl => {
-                return Some(if self.running { Action::Interrupt } else { Action::Quit });
+                return Some(if self.running {
+                    Action::Interrupt
+                } else {
+                    Action::Quit
+                });
             }
             KeyCode::Char('d') if ctrl && self.input.is_empty() => return Some(Action::Quit),
             KeyCode::Esc if self.running => return Some(Action::Interrupt),
@@ -187,7 +247,10 @@ impl App {
     }
 
     fn byte_index(&self, char_index: usize) -> usize {
-        self.input.char_indices().nth(char_index).map_or(self.input.len(), |(i, _)| i)
+        self.input
+            .char_indices()
+            .nth(char_index)
+            .map_or(self.input.len(), |(i, _)| i)
     }
 
     fn insert(&mut self, c: char) {
@@ -248,7 +311,12 @@ mod tests {
     use super::*;
 
     fn key(code: KeyCode, modifiers: KeyModifiers) -> KeyEvent {
-        KeyEvent { code, modifiers, kind: KeyEventKind::Press, state: KeyEventState::NONE }
+        KeyEvent {
+            code,
+            modifiers,
+            kind: KeyEventKind::Press,
+            state: KeyEventState::NONE,
+        }
     }
 
     fn press(app: &mut App, code: KeyCode) -> Option<Action> {
@@ -361,13 +429,21 @@ mod tests {
         a.apply_event(&EventKind::AssistantDelta("he".into()));
         a.apply_event(&EventKind::AssistantDelta("llo <tool_call>".into()));
         a.apply_event(&EventKind::AssistantMessage("hello".into()));
-        assert_eq!(a.feed, vec![Entry::Assistant { text: "hello".into(), streaming: false }]);
+        assert_eq!(
+            a.feed,
+            vec![Entry::Assistant {
+                text: "hello".into(),
+                streaming: false
+            }]
+        );
     }
 
     #[test]
     fn empty_final_message_drops_the_streamed_entry() {
         let mut a = app();
-        a.apply_event(&EventKind::AssistantDelta("<tool_call>{}</tool_call>".into()));
+        a.apply_event(&EventKind::AssistantDelta(
+            "<tool_call>{}</tool_call>".into(),
+        ));
         a.apply_event(&EventKind::AssistantMessage(String::new()));
         assert!(a.feed.is_empty());
     }
@@ -388,7 +464,9 @@ mod tests {
             output: "out".into(),
             is_error: true,
         });
-        assert!(matches!(&a.feed[0], Entry::Tool { outcome: Some(o), .. } if o.output == "out" && o.is_error));
+        assert!(
+            matches!(&a.feed[0], Entry::Tool { outcome: Some(o), .. } if o.output == "out" && o.is_error)
+        );
         assert!(matches!(&a.feed[1], Entry::Tool { outcome: None, .. }));
     }
 

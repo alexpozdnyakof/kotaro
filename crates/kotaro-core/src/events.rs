@@ -9,10 +9,25 @@ pub struct AgentEvent {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum EventKind {
+    /// Model reasoning, streamed live; not part of history.
+    ThinkingDelta(String),
     AssistantDelta(String),
     AssistantMessage(String),
-    ToolCall { call_id: String, name: String, arguments: String },
-    ToolResult { call_id: String, name: String, output: String, is_error: bool },
-    ContextStats { used_tokens: u64 },
-    Finished { steps: usize },
+    ToolCall {
+        call_id: String,
+        name: String,
+        arguments: String,
+    },
+    ToolResult {
+        call_id: String,
+        name: String,
+        output: String,
+        is_error: bool,
+    },
+    ContextStats {
+        used_tokens: u64,
+    },
+    Finished {
+        steps: usize,
+    },
 }

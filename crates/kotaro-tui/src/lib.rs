@@ -117,7 +117,11 @@ fn spawn_turn(
     let (agent, history, done) = (agent.clone(), history.clone(), done.clone());
     tokio::spawn(async move {
         let mut history = history.lock().await;
-        let result = agent.run(&mut history, &text).await.map(|_| ()).map_err(|e| e.to_string());
+        let result = agent
+            .run(&mut history, &text)
+            .await
+            .map(|_| ())
+            .map_err(|e| e.to_string());
         let _ = done.send(result);
     })
 }
@@ -149,7 +153,11 @@ mod tests {
     use super::*;
 
     fn event(kind: EventKind) -> AgentEvent {
-        AgentEvent { agent_id: "main".into(), task_id: "t".into(), kind }
+        AgentEvent {
+            agent_id: "main".into(),
+            task_id: "t".into(),
+            kind,
+        }
     }
 
     #[test]
@@ -174,7 +182,10 @@ mod tests {
             app.feed,
             vec![
                 Entry::User("hi".into()),
-                Entry::Assistant { text: "Hi!".into(), streaming: false },
+                Entry::Assistant {
+                    text: "Hi!".into(),
+                    streaming: false
+                },
             ]
         );
         assert!(!app.running);

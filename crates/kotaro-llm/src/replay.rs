@@ -15,7 +15,10 @@ pub struct ReplayProvider {
 
 impl ReplayProvider {
     pub fn new(script: impl IntoIterator<Item = Completion>) -> Self {
-        Self { script: Mutex::new(script.into_iter().collect()), requests: Mutex::default() }
+        Self {
+            script: Mutex::new(script.into_iter().collect()),
+            requests: Mutex::default(),
+        }
     }
 
     pub fn requests(&self) -> Vec<ChatRequest> {
@@ -27,7 +30,12 @@ impl ReplayProvider {
 impl LlmProvider for ReplayProvider {
     async fn stream_chat(&self, req: ChatRequest) -> Result<EventStream, LlmError> {
         self.requests.lock().unwrap().push(req);
-        let c = self.script.lock().unwrap().pop_front().ok_or(LlmError::ReplayExhausted)?;
+        let c = self
+            .script
+            .lock()
+            .unwrap()
+            .pop_front()
+            .ok_or(LlmError::ReplayExhausted)?;
 
         let mut events = Vec::new();
         if !c.text.is_empty() {
@@ -41,7 +49,10 @@ impl LlmProvider for ReplayProvider {
                 arguments: call.arguments,
             });
         }
-        events.push(StreamEvent::Done { usage: c.usage, finish_reason: c.finish_reason });
+        events.push(StreamEvent::Done {
+            usage: c.usage,
+            finish_reason: c.finish_reason,
+        });
         Ok(Box::pin(stream::iter(events.into_iter().map(Ok))))
     }
 }

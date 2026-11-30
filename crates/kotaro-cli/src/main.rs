@@ -1,58 +1,82 @@
 use std::io::Write;
 use std::sync::Arc;
 
-use anyhow::Result;
-use clap::{Parser, Subcommand};
+use anyhow::{Context, Result};
+use clap::{Args, Parser, Subcommand};
 use kotaro_core::{Agent, AgentConfig, EventKind};
 use kotaro_llm::{OpenAiCompat, OpenAiConfig};
 use kotaro_tools::Registry;
+use kotaro_tui::TuiConfig;
 use tokio::sync::mpsc::unbounded_channel;
 
 #[derive(Parser)]
 #[command(name = "kotaro", version, about = "Local AI agent for security research")]
 struct Cli {
+    #[command(flatten)]
+    model: ModelArgs,
+    /// Without a subcommand, opens the interactive TUI.
     #[command(subcommand)]
-    command: Command,
+    command: Option<Command>,
+}
+
+#[derive(Args)]
+struct ModelArgs {
+    /// OpenAI-compatible endpoint, including the /v1 prefix.
+    #[arg(long, global = true, env = "KOTARO_BASE_URL", default_value = "http://127.0.0.1:11434/v1")]
+    base_url: String,
+    /// Model name sent to the server (required; clap forbids required global args).
+    #[arg(long, global = true, env = "KOTARO_MODEL")]
+    model: Option<String>,
+    #[arg(long, global = true, env = "KOTARO_API_KEY")]
+    api_key: Option<String>,
+    /// Context window of the model, used for the usage indicator.
+    #[arg(long, global = true, env = "KOTARO_CONTEXT_WINDOW", default_value_t = 32_768)]
+    context_window: u64,
+    #[arg(long, global = true, default_value_t = 20)]
+    max_steps: usize,
+    #[arg(long, global = true)]
+    system: Option<String>,
 }
 
 #[derive(Subcommand)]
 enum Command {
     /// Run a task headlessly and print the result.
-    Run {
-        task: String,
-        /// OpenAI-compatible endpoint, including the /v1 prefix.
-        #[arg(long, env = "KOTARO_BASE_URL", default_value = "http://127.0.0.1:11434/v1")]
-        base_url: String,
-        #[arg(long, env = "KOTARO_MODEL")]
-        model: String,
-        #[arg(long, env = "KOTARO_API_KEY")]
-        api_key: Option<String>,
-        #[arg(long, default_value_t = 20)]
-        max_steps: usize,
-        #[arg(long)]
-        system: Option<String>,
-    },
+    Run { task: String },
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    match Cli::parse().command {
-        Command::Run { task, base_url, model, api_key, max_steps, system } => {
-            let provider = Arc::new(OpenAiCompat::new(OpenAiConfig { base_url, model, api_key }));
-            let (tx, mut rx) = unbounded_channel();
-            let config = AgentConfig {
-                system_prompt: system.unwrap_or_default(),
-                max_steps,
-                ..Default::default()
-            };
-            let agent = Agent::new(provider, Registry::new(), config, tx);
+    let cli = Cli::parse();
+    let m = cli.model;
+    let model = m.model.context("--model (or KOTARO_MODEL) is required")?;
 
+    let provider = Arc::new(OpenAiCompat::new(OpenAiConfig {
+        base_url: m.base_url,
+        model: model.clone(),
+        api_key: m.api_key,
+    }));
+    let (tx, mut rx) = unbounded_channel();
+    let config = AgentConfig {
+        system_prompt: m.system.unwrap_or_default(),
+        max_steps: m.max_steps,
+        ..Default::default()
+    };
+    let agent = Agent::new(provider, Registry::new(), config, tx);
+
+    match cli.command {
+        None => {
+            let tui = TuiConfig { model, context_window: m.context_window };
+            kotaro_tui::run(agent, rx, tui).await?;
+        }
+        Some(Command::Run { task }) => {
             let printer = tokio::spawn(async move {
                 while let Some(event) = rx.recv().await {
                     match event.kind {
                         EventKind::AssistantDelta(t) => {
-                            print!("{t}");
-                            let _ = std::io::stdout().flush();
+                            // Ignore write errors: a closed pipe (`| head`) is not a failure.
+                            let mut out = std::io::stdout();
+                            let _ = out.write_all(t.as_bytes());
+                            let _ = out.flush();
                         }
                         EventKind::ToolCall { name, arguments, .. } => {
                             eprintln!("\n[tool] {name} {arguments}")
@@ -60,12 +84,13 @@ async fn main() -> Result<()> {
                         EventKind::ToolResult { name, is_error, .. } => {
                             eprintln!("[tool result] {name}{}", if is_error { " (error)" } else { "" })
                         }
-                        EventKind::Finished { .. } => println!(),
+                        EventKind::Finished { .. } => {
+                            let _ = writeln!(std::io::stdout());
+                        }
                         _ => {}
                     }
                 }
             });
-
             let result = agent.run(&mut Vec::new(), &task).await;
             drop(agent);
             printer.await?;
@@ -73,4 +98,25 @@ async fn main() -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::CommandFactory;
+
+    use super::*;
+
+    #[test]
+    fn cli_definition_is_valid() {
+        Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn model_flags_work_before_and_after_the_subcommand() {
+        let a = Cli::try_parse_from(["kotaro", "--model", "m", "run", "task"]).unwrap();
+        let b = Cli::try_parse_from(["kotaro", "run", "task", "--model", "m"]).unwrap();
+        assert_eq!(a.model.model.as_deref(), Some("m"));
+        assert_eq!(b.model.model.as_deref(), Some("m"));
+        assert!(Cli::try_parse_from(["kotaro", "--model", "m"]).unwrap().command.is_none());
+    }
 }

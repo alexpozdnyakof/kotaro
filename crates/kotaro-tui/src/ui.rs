@@ -1,0 +1,409 @@
+use ratatui::Frame;
+use ratatui::layout::{Constraint, Layout, Position};
+use ratatui::style::{Color, Modifier, Style, Stylize};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Borders, Paragraph};
+use unicode_width::UnicodeWidthChar;
+
+use crate::app::{App, Entry};
+
+const MAX_INPUT_ROWS: usize = 6;
+const MAX_TOOL_OUTPUT_LINES: usize = 100;
+const ARGS_PREVIEW_CHARS: usize = 60;
+
+pub fn render(frame: &mut Frame, app: &mut App) {
+    let area = frame.area();
+    let input_width = usize::from(area.width.saturating_sub(2)).max(1);
+    let (rows, (cursor_row, cursor_col)) = layout_input(&app.input, app.cursor, input_width);
+    let visible = rows.len().min(MAX_INPUT_ROWS);
+
+    let [feed_area, input_area, status_area] = Layout::vertical([
+        Constraint::Min(1),
+        Constraint::Length(visible as u16 + 2),
+        Constraint::Length(1),
+    ])
+    .areas(area);
+
+    let lines = feed_lines(app, usize::from(feed_area.width));
+    let height = usize::from(feed_area.height);
+    app.scroll_back = app.scroll_back.min(lines.len().saturating_sub(height));
+    let end = lines.len() - app.scroll_back;
+    let start = end.saturating_sub(height);
+    frame.render_widget(Paragraph::new(lines[start..end].to_vec()), feed_area);
+
+    let first_row = (cursor_row + 1).saturating_sub(visible);
+    let title = if app.running {
+        " running… Esc to interrupt "
+    } else {
+        " Enter send · Alt+Enter newline · Ctrl+O tool output "
+    };
+    let input_lines: Vec<Line> =
+        rows[first_row..first_row + visible].iter().map(|r| Line::raw(r.as_str())).collect();
+    frame.render_widget(
+        Paragraph::new(input_lines).block(Block::new().borders(Borders::ALL).title(title)),
+        input_area,
+    );
+    frame.set_cursor_position(Position {
+        x: input_area.x + 1 + cursor_col as u16,
+        y: input_area.y + 1 + (cursor_row - first_row) as u16,
+    });
+
+    frame.render_widget(Paragraph::new(status_line(app)), status_area);
+}
+
+fn status_line(app: &App) -> Line<'static> {
+    let pct = (app.used_tokens * 100).checked_div(app.window).unwrap_or(0);
+    let ctx_color = match pct {
+        0..=64 => Color::Green,
+        65..=84 => Color::Yellow,
+        _ => Color::Red,
+    };
+    let mut spans = vec![
+        Span::styled(" kotaro ", Style::new().add_modifier(Modifier::REVERSED)),
+        if app.running { Span::raw(" ● working ").yellow() } else { Span::raw(" ○ idle ").dim() },
+        Span::styled(
+            format!(" ctx {}/{} ({pct}%) ", fmt_tokens(app.used_tokens), fmt_tokens(app.window)),
+            Style::new().fg(ctx_color),
+        ),
+    ];
+    if app.scroll_back > 0 {
+        spans.push(Span::raw(" ↑ scrolled (PgDn) ").cyan());
+    }
+    // Last, so a narrow terminal cuts the model name rather than the numbers.
+    spans.push(Span::raw(format!(" {} ", short_model(&app.model))).dim());
+    Line::from(spans)
+}
+
+/// `hf.co/org/Model-Q4_K_M` -> `Model-Q4_K_M`.
+fn short_model(model: &str) -> &str {
+    model.rsplit('/').next().unwrap_or(model)
+}
+
+fn fmt_tokens(n: u64) -> String {
+    if n < 1000 { n.to_string() } else { format!("{:.1}k", n as f64 / 1000.0) }
+}
+
+pub(crate) fn feed_lines(app: &App, width: usize) -> Vec<Line<'static>> {
+    let body_width = width.saturating_sub(2).max(8);
+    let mut out: Vec<Line<'static>> = Vec::new();
+
+    for entry in &app.feed {
+        match entry {
+            Entry::User(text) => {
+                for (i, row) in wrap(text, body_width).into_iter().enumerate() {
+                    let prefix = if i == 0 { "❯ " } else { "  " };
+                    out.push(Line::from(vec![
+                        Span::styled(prefix, Style::new().fg(Color::Cyan).bold()),
+                        Span::styled(row, Style::new().bold()),
+                    ]));
+                }
+            }
+            Entry::Assistant { text, streaming } => {
+                let mut rows = wrap(text, body_width);
+                if *streaming {
+                    match rows.last_mut() {
+                        Some(last) => last.push('▍'),
+                        None => rows.push("▍".into()),
+                    }
+                }
+                out.extend(rows.into_iter().map(|r| Line::raw(format!("  {r}"))));
+            }
+            Entry::Tool { name, arguments, outcome, .. } => {
+                tool_lines(&mut out, name, arguments, outcome.as_ref(), app.expand_tools, width);
+            }
+            Entry::Error(text) => {
+                for (i, row) in wrap(text, body_width).into_iter().enumerate() {
+                    let prefix = if i == 0 { "✗ " } else { "  " };
+                    out.push(Line::styled(format!("{prefix}{row}"), Style::new().fg(Color::Red)));
+                }
+            }
+            Entry::Notice(text) => {
+                out.push(Line::styled(format!("· {text}"), Style::new().dim().italic()));
+            }
+        }
+        out.push(Line::raw(""));
+    }
+    out
+}
+
+fn tool_lines(
+    out: &mut Vec<Line<'static>>,
+    name: &str,
+    arguments: &str,
+    outcome: Option<&crate::app::ToolOutcome>,
+    expanded: bool,
+    width: usize,
+) {
+    let args = truncate(&arguments.split_whitespace().collect::<Vec<_>>().join(" "), ARGS_PREVIEW_CHARS);
+    let mut header = vec![
+        Span::raw("  ⚙ ").dim(),
+        Span::styled(name.to_string(), Style::new().bold()),
+        Span::raw(format!(" {args}")).dim(),
+    ];
+    match outcome {
+        None => header.push(Span::raw(" …").yellow()),
+        Some(o) => {
+            header.push(if o.is_error { Span::raw(" ✗").red() } else { Span::raw(" ✓").green() });
+            let n = o.output.lines().count();
+            if !expanded && !o.is_error && n > 0 {
+                header.push(Span::raw(format!(" ({n} lines)")).dim());
+            }
+        }
+    }
+    out.push(Line::from(header));
+
+    let Some(o) = outcome else { return };
+    let color = if o.is_error { Color::Red } else { Color::DarkGray };
+    if expanded {
+        let rows = wrap(&o.output, width.saturating_sub(6).max(8));
+        let hidden = rows.len().saturating_sub(MAX_TOOL_OUTPUT_LINES);
+        for row in rows.into_iter().take(MAX_TOOL_OUTPUT_LINES) {
+            out.push(Line::styled(format!("    │ {row}"), Style::new().fg(color)));
+        }
+        if hidden > 0 {
+            out.push(Line::styled(format!("    │ … {hidden} more lines"), Style::new().fg(color)));
+        }
+    } else if o.is_error {
+        let first = o.output.lines().next().unwrap_or("");
+        out.push(Line::styled(
+            format!("    ! {}", truncate(first, width.saturating_sub(6).max(8))),
+            Style::new().fg(color),
+        ));
+    }
+}
+
+fn truncate(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    let mut t: String = s.chars().take(max.saturating_sub(1)).collect();
+    t.push('…');
+    t
+}
+
+fn wrap(text: &str, width: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in text.split('\n') {
+        if line.is_empty() {
+            out.push(String::new());
+        } else {
+            out.extend(textwrap::wrap(line, width.max(1)).into_iter().map(|c| c.into_owned()));
+        }
+    }
+    out
+}
+
+/// Hard-wraps the input at `width` display columns and maps the char-index cursor to
+/// a `(row, column)` inside the wrapped rows.
+pub(crate) fn layout_input(text: &str, cursor: usize, width: usize) -> (Vec<String>, (usize, usize)) {
+    let width = width.max(1);
+    let mut rows = Vec::new();
+    let mut row = String::new();
+    let mut col = 0;
+    let mut pos = None;
+
+    for (i, ch) in text.chars().enumerate() {
+        if ch == '\n' {
+            if i == cursor {
+                pos = Some((rows.len(), col));
+            }
+            rows.push(std::mem::take(&mut row));
+            col = 0;
+            continue;
+        }
+        let w = ch.width().unwrap_or(0);
+        if col + w > width {
+            rows.push(std::mem::take(&mut row));
+            col = 0;
+        }
+        if i == cursor {
+            pos = Some((rows.len(), col));
+        }
+        row.push(ch);
+        col += w;
+    }
+    if col >= width {
+        rows.push(std::mem::take(&mut row));
+        col = 0;
+    }
+    let pos = pos.unwrap_or((rows.len(), col));
+    rows.push(row);
+    (rows, pos)
+}
+
+#[cfg(test)]
+mod tests {
+    use kotaro_core::EventKind;
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    use super::*;
+
+    fn screen(app: &mut App, w: u16, h: u16) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+        terminal.draw(|f| render(f, app)).unwrap();
+        let buf = terminal.backend().buffer();
+        (0..h)
+            .map(|y| (0..w).map(|x| buf[(x, y)].symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn app() -> App {
+        App::new("qwen-27b".into(), 32_000)
+    }
+
+    fn tool_call(app: &mut App, id: &str, output: &str, is_error: bool) {
+        app.apply_event(&EventKind::ToolCall {
+            call_id: id.into(),
+            name: "scan".into(),
+            arguments: "{\"host\": \"a.b\"}".into(),
+        });
+        app.apply_event(&EventKind::ToolResult {
+            call_id: id.into(),
+            name: "scan".into(),
+            output: output.into(),
+            is_error,
+        });
+    }
+
+    #[test]
+    fn layout_wraps_and_tracks_the_cursor() {
+        let (rows, pos) = layout_input("abcdef", 4, 4);
+        assert_eq!(rows, vec!["abcd", "ef"]);
+        assert_eq!(pos, (1, 0));
+        let (rows, pos) = layout_input("ab\ncd", 5, 10);
+        assert_eq!(rows, vec!["ab", "cd"]);
+        assert_eq!(pos, (1, 2));
+    }
+
+    #[test]
+    fn layout_puts_the_cursor_on_a_fresh_row_when_the_line_is_full() {
+        let (rows, pos) = layout_input("abcd", 4, 4);
+        assert_eq!(rows, vec!["abcd", ""]);
+        assert_eq!(pos, (1, 0));
+        assert_eq!(layout_input("", 0, 4), (vec![String::new()], (0, 0)));
+    }
+
+    #[test]
+    fn layout_counts_wide_chars_by_display_width() {
+        let (rows, pos) = layout_input("日本語", 3, 4);
+        assert_eq!(rows, vec!["日本", "語"]);
+        assert_eq!(pos, (1, 2));
+    }
+
+    #[test]
+    fn renders_conversation_and_status() {
+        let mut a = app();
+        a.begin_turn("scan the target".into());
+        a.apply_event(&EventKind::AssistantDelta("Working on it".into()));
+        a.apply_event(&EventKind::ContextStats { used_tokens: 8_000 });
+        let s = screen(&mut a, 60, 12);
+        assert!(s.contains("❯ scan the target"));
+        assert!(s.contains("Working on it▍"));
+        assert!(s.contains("qwen-27b"));
+        assert!(s.contains("ctx 8.0k/32.0k (25%)"));
+        assert!(s.contains("working"));
+        assert!(s.contains("Esc to interrupt"));
+    }
+
+    #[test]
+    fn tool_output_is_collapsed_until_toggled() {
+        let mut a = app();
+        tool_call(&mut a, "1", "line one\nline two", false);
+        let collapsed = screen(&mut a, 60, 12);
+        assert!(collapsed.contains("scan"));
+        assert!(collapsed.contains("(2 lines)"));
+        assert!(!collapsed.contains("line one"));
+
+        a.expand_tools = true;
+        let expanded = screen(&mut a, 60, 12);
+        assert!(expanded.contains("│ line one"));
+        assert!(expanded.contains("│ line two"));
+    }
+
+    #[test]
+    fn collapsed_tool_errors_still_show_their_first_line() {
+        let mut a = app();
+        tool_call(&mut a, "1", "connection refused\nmore detail", true);
+        let s = screen(&mut a, 60, 12);
+        assert!(s.contains("! connection refused"));
+        assert!(!s.contains("more detail"));
+    }
+
+    #[test]
+    fn scrolling_back_reveals_older_lines_and_is_clamped() {
+        let mut a = app();
+        for i in 0..10 {
+            a.begin_turn(format!("message {i}"));
+            a.finish_turn(Ok(()));
+        }
+        let tail = screen(&mut a, 40, 10);
+        assert!(tail.contains("message 9"));
+        assert!(!tail.contains("message 0"));
+
+        a.scroll_back = 1_000;
+        let top = screen(&mut a, 80, 10);
+        assert!(top.contains("message 0"));
+        assert!(!top.contains("message 9"));
+        assert!(a.scroll_back < 1_000);
+        assert!(top.contains("scrolled"));
+    }
+
+    #[test]
+    fn long_input_keeps_the_cursor_row_visible() {
+        let mut a = app();
+        a.input = (0..10).map(|i| format!("row{i}")).collect::<Vec<_>>().join("\n");
+        a.cursor = a.input.chars().count();
+        let s = screen(&mut a, 40, 14);
+        assert!(s.contains("row9"));
+        assert!(!s.contains("row0"));
+    }
+
+    #[test]
+    fn narrow_terminal_does_not_panic() {
+        let mut a = app();
+        a.begin_turn("a long message that has to wrap many times".into());
+        tool_call(&mut a, "1", "x".repeat(200).as_str(), false);
+        a.expand_tools = true;
+        screen(&mut a, 12, 6);
+        screen(&mut a, 1, 3);
+    }
+
+    #[test]
+    fn status_keeps_state_and_context_when_the_model_name_is_long() {
+        let mut a = App::new("hf.co/some-org/A-Very-Long-Model-Name-Q4_K_M".into(), 32_000);
+        a.used_tokens = 4;
+        let s = screen(&mut a, 50, 8);
+        let status = s.lines().last().unwrap();
+        assert!(status.contains("idle"), "{status}");
+        assert!(status.contains("ctx 4/32.0k (0%)"), "{status}");
+        assert!(!status.contains("hf.co"), "{status}");
+    }
+
+    #[test]
+    fn repeated_draws_on_one_terminal_show_the_reply_once() {
+        let mut a = app();
+        let mut terminal = Terminal::new(TestBackend::new(60, 12)).unwrap();
+        let mut draw = |a: &mut App| {
+            terminal.draw(|f| render(f, a)).unwrap();
+            let buf = terminal.backend().buffer();
+            (0..12u16)
+                .map(|y| (0..60u16).map(|x| buf[(x, y)].symbol()).collect::<String>().trim_end().to_string())
+                .collect::<Vec<_>>()
+        };
+        a.begin_turn("Say hi".into());
+        draw(&mut a);
+        a.apply_event(&EventKind::ContextStats { used_tokens: 4 });
+        a.apply_event(&EventKind::AssistantDelta("Hi".into()));
+        draw(&mut a);
+        a.apply_event(&EventKind::AssistantDelta("!".into()));
+        draw(&mut a);
+        a.apply_event(&EventKind::AssistantMessage("Hi!".into()));
+        a.apply_event(&EventKind::Finished { steps: 1 });
+        a.finish_turn(Ok(()));
+        let rows = draw(&mut a);
+        let replies = rows.iter().filter(|r| r.contains("Hi!")).count();
+        assert_eq!(replies, 1, "{rows:#?}");
+    }
+}

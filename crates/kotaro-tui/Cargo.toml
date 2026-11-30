@@ -1,0 +1,13 @@
+[package]
+name = "kotaro-tui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+kotaro-core.workspace = true
+kotaro-llm.workspace = true
+ratatui.workspace = true
+textwrap.workspace = true
+tokio.workspace = true
+unicode-width.workspace = true

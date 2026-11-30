@@ -130,6 +130,31 @@ impl Policy {
         }
     }
 
+    /// Paths the agent must never modify: its own configuration, which holds the rules that
+    /// constrain it.
+    pub fn is_protected_path(&self, path: &str) -> bool {
+        let norm = path.replace('\\', "/");
+        norm.split('/').any(|c| c == ".kotaro") || norm.contains(".config/kotaro")
+    }
+
+    /// Paths that commonly hold credentials. Reading them needs confirmation.
+    pub fn is_sensitive_path(&self, path: &str) -> bool {
+        let norm = path.replace('\\', "/");
+        let name = norm.rsplit('/').next().unwrap_or("");
+        norm.split('/')
+            .any(|c| matches!(c, ".ssh" | ".aws" | ".gnupg" | ".kube" | ".docker"))
+            || name == ".env"
+            || name.starts_with(".env.")
+            || name.starts_with("id_rsa")
+            || name.starts_with("id_ed25519")
+            || matches!(
+                name,
+                ".netrc" | ".npmrc" | ".pgpass" | "credentials" | "keystore"
+            )
+            || name.ends_with(".pem")
+            || name.ends_with(".p12")
+    }
+
     pub fn mode(&self) -> Mode {
         self.mode
     }
@@ -190,6 +215,19 @@ impl Policy {
             }
             self.check_targets(s, &mut a);
         }
+        if a.class >= Class::Active
+            && simples
+                .iter()
+                .flat_map(|s| {
+                    s.words
+                        .iter()
+                        .skip(1)
+                        .chain(s.redirects.iter().map(|(_, t)| t))
+                })
+                .any(|w| self.is_protected_path(w))
+        {
+            a.denied = Some("the agent may not modify its own configuration".into());
+        }
         a
     }
 
@@ -249,6 +287,12 @@ impl Policy {
         {
             class = bumped;
             note = Some(why);
+        }
+        if class < Class::Active
+            && let Some(p) = s.words.iter().skip(1).find(|w| self.is_sensitive_path(w))
+        {
+            class = Class::Active;
+            note = Some(format!("touches `{p}`, which may hold credentials"));
         }
         for (op, target) in &s.redirects {
             if op.starts_with('<') || target == "/dev/null" {
@@ -793,6 +837,39 @@ mod tests {
             Policy::new(guided, None).decide(&write),
             Decision::Ask { .. }
         ));
+    }
+
+    #[test]
+    fn the_agent_cannot_rewrite_its_own_config() {
+        let p = policy();
+        for cmd in [
+            "echo 'mode: auto' > .kotaro/permissions.yaml",
+            "rm -r ./.kotaro",
+            "sed -i s/a/b/ ~/.config/kotaro/scope.yaml",
+            "cp evil.yaml .kotaro/scope.yaml",
+        ] {
+            assert!(p.assess_command(cmd).denied.is_some(), "{cmd}");
+        }
+        // Reading it is fine.
+        let a = p.assess_command("cat .kotaro/scope.yaml");
+        assert!(a.denied.is_none());
+        assert_eq!(a.class, Class::Read);
+    }
+
+    #[test]
+    fn reading_credential_files_needs_confirmation() {
+        let p = policy();
+        for cmd in [
+            "cat ~/.ssh/id_rsa",
+            "cat .env",
+            "head ~/.aws/credentials",
+            "cat key.pem",
+        ] {
+            let a = p.assess_command(cmd);
+            assert_eq!(a.class, Class::Active, "{cmd}");
+            assert!(matches!(p.decide(&a), Decision::Ask { .. }), "{cmd}");
+        }
+        assert_eq!(p.assess_command("cat README.md").class, Class::Read);
     }
 
     #[test]

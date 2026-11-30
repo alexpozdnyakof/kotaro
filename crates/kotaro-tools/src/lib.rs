@@ -1,6 +1,6 @@
-//! Tool trait, registry and mock tools. Built-in tools, the command classifier
-//! and scope-guard arrive in milestone 3.
+//! Tool trait, registry, built-in tools and mock tools.
 
+pub mod builtin;
 mod mock;
 mod registry;
 

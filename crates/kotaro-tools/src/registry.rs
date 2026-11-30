@@ -3,6 +3,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use kotaro_llm::ToolSpec;
+use kotaro_security::{Assessment, Class};
 use serde_json::Value;
 
 #[derive(Debug, thiserror::Error)]
@@ -14,6 +15,13 @@ pub enum ToolError {
 #[async_trait]
 pub trait Tool: Send + Sync {
     fn spec(&self) -> ToolSpec;
+
+    /// Judges what a call would do before it runs. Anything a tool does not classify itself
+    /// is `active`: unknown means ask.
+    fn assess(&self, args: &Value) -> Assessment {
+        Assessment::new(Class::Active, format!("{} {}", self.spec().name, args))
+    }
+
     async fn call(&self, args: Value) -> Result<String, ToolError>;
 }
 

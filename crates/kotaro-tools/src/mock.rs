@@ -2,6 +2,7 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use kotaro_llm::ToolSpec;
+use kotaro_security::{Assessment, Class};
 use serde_json::{Value, json};
 
 use crate::{Tool, ToolError};
@@ -12,6 +13,7 @@ pub struct MockTool {
     name: String,
     response: Result<String, String>,
     calls: Arc<Mutex<Vec<Value>>>,
+    class: Class,
 }
 
 impl MockTool {
@@ -20,6 +22,7 @@ impl MockTool {
             name: name.into(),
             response: Ok(response.into()),
             calls: Arc::default(),
+            class: Class::Read,
         }
     }
 
@@ -28,7 +31,14 @@ impl MockTool {
             name: name.into(),
             response: Err(error.into()),
             calls: Arc::default(),
+            class: Class::Read,
         }
+    }
+
+    /// The class the tool reports for every call (default `read`).
+    pub fn with_class(mut self, class: Class) -> Self {
+        self.class = class;
+        self
     }
 
     pub fn calls(&self) -> Vec<Value> {
@@ -44,6 +54,10 @@ impl Tool for MockTool {
             description: format!("mock tool {}", self.name),
             parameters: json!({ "type": "object" }),
         }
+    }
+
+    fn assess(&self, _args: &Value) -> Assessment {
+        Assessment::new(self.class, format!("mock {}", self.name))
     }
 
     async fn call(&self, args: Value) -> Result<String, ToolError> {

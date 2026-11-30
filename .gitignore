@@ -1,3 +1,4 @@
 /target
 .kotaro/
 *.db
+.DS_Store

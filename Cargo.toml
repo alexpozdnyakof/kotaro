@@ -23,6 +23,7 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "io-ut
 unicode-width = "0.2"
 
 kotaro-llm = { path = "crates/kotaro-llm" }
+kotaro-mcp = { path = "crates/kotaro-mcp" }
 kotaro-memory = { path = "crates/kotaro-memory" }
 kotaro-security = { path = "crates/kotaro-security" }
 kotaro-tools = { path = "crates/kotaro-tools" }

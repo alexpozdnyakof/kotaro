@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use kotaro_llm::{
@@ -61,6 +61,9 @@ pub struct Agent {
     scanner: InjectionScanner,
     /// Set when the last tool output looked like an injection; the next call needs approval.
     tainted: AtomicBool,
+    /// Prompt size at the last compaction that did not pay off. Trying again before the prompt
+    /// has grown costs a model call for the same useless result.
+    compact_floor: AtomicU64,
 }
 
 impl Agent {
@@ -81,6 +84,7 @@ impl Agent {
             aux: None,
             scanner: InjectionScanner::default(),
             tainted: AtomicBool::new(false),
+            compact_floor: AtomicU64::new(0),
         }
     }
 
@@ -104,16 +108,28 @@ impl Agent {
         let system = self
             .system_message()
             .map_or(0, |s| tokens::estimate_tokens(&s));
-        let used = system + tokens::estimate_messages(history);
+        // The tool definitions are sent with every request and count against the window too.
+        let tool_specs = tokens::estimate_tokens(
+            &serde_json::to_string(&self.tools.specs()).unwrap_or_default(),
+        );
+        let used = system + tool_specs + tokens::estimate_messages(history);
         if (used as f32) < cfg.window as f32 * cfg.compact_at {
             return;
         }
+        let floor = self.compact_floor.load(Ordering::Relaxed);
+        if used < floor + cfg.window / 10 && floor > 0 {
+            return;
+        }
         let summarizer = self.aux.as_ref().unwrap_or(&self.provider);
-        if let Some(done) = context::compact(cfg, summarizer, history).await {
-            self.emit(EventKind::Compacted {
-                before_tokens: done.before,
-                after_tokens: done.after,
-            });
+        match context::compact(cfg, summarizer, history).await {
+            Some(done) => {
+                self.compact_floor.store(0, Ordering::Relaxed);
+                self.emit(EventKind::Compacted {
+                    before_tokens: done.before,
+                    after_tokens: done.after,
+                });
+            }
+            None => self.compact_floor.store(used, Ordering::Relaxed),
         }
     }
 
@@ -860,6 +876,30 @@ mod tests {
                     .iter()
                     .any(|e| matches!(e, EventKind::Compacted { .. }))
             );
+        }
+
+        #[tokio::test]
+        async fn a_compaction_that_does_not_pay_off_is_not_retried_every_step() {
+            let tool = MockTool::new("t", "ok");
+            let useless = "word ".repeat(3000);
+            let script = vec![
+                text(&useless),
+                calls(vec![call("cX", "t", "{}")]),
+                calls(vec![call("cX", "t", "{}")]),
+                text("final answer"),
+            ];
+            let (mut agent, provider, _rx) = setup(script, &tool, 6);
+            agent.config.context.window = 400;
+            agent.config.context.keep = 0.2;
+            let mut history = vec![
+                Message::user("old question ".repeat(60)),
+                Message::assistant("old answer ".repeat(60), vec![]),
+                Message::user("another one ".repeat(30)),
+                Message::assistant("another answer", vec![]),
+            ];
+            agent.run(&mut history, "new question").await.unwrap();
+            // One failed summarization, then three real calls; no second summarization.
+            assert_eq!(provider.requests().len(), 4);
         }
 
         #[tokio::test]

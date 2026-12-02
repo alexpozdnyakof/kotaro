@@ -44,6 +44,9 @@ impl ContextConfig {
     }
 }
 
+/// Compaction is only applied when the history shrinks to at most this share of its size.
+const MIN_GAIN: f32 = 0.85;
+
 const EXCERPT_CHARS: usize = 600;
 
 /// Asks a model for a plain-text answer.
@@ -242,14 +245,15 @@ pub(crate) async fn compact(
         Some(s) => format!("[Summary of the earlier conversation, written by kotaro]\n{s}"),
         None => "[Earlier conversation was dropped to free context. Rely on the plan and project memory shown in the system prompt.]".to_string(),
     };
-    let tail: Vec<Message> = history.split_off(cut);
-    history.clear();
-    history.push(Message::user(note));
-    history.extend(tail);
-    Some(Compacted {
-        before,
-        after: tokens::estimate_messages(history),
-    })
+    let mut compacted = vec![Message::user(note)];
+    compacted.extend_from_slice(&history[cut..]);
+    let after = tokens::estimate_messages(&compacted);
+    // A summary about as long as what it replaces frees nothing and loses detail.
+    if after as f32 > before as f32 * MIN_GAIN {
+        return None;
+    }
+    *history = compacted;
+    Some(Compacted { before, after })
 }
 
 #[cfg(test)]
@@ -400,6 +404,22 @@ mod tests {
                 .skip(1)
                 .all(|m| m.role != Role::Tool || h.iter().any(|a| !a.tool_calls.is_empty()))
         );
+    }
+
+    #[tokio::test]
+    async fn a_summary_that_frees_nothing_leaves_the_history_alone() {
+        let mut h = convo();
+        let before = h.clone();
+        let cfg = ContextConfig {
+            window: 200,
+            keep: 0.1,
+            ..Default::default()
+        };
+        // A summary as long as the conversation it replaces.
+        let long = "word ".repeat(2000);
+        let s = provider(&[long.as_str()]);
+        assert!(compact(&cfg, &s, &mut h).await.is_none());
+        assert_eq!(h, before);
     }
 
     #[tokio::test]

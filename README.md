@@ -67,6 +67,23 @@ enabled: true
 profile: workspace   # workspace | read-only | strict
 ```
 
+`providers.yaml` (модели и приватность)
+```yaml
+cloud: allow          # только в проектном файле; разрешает облачные профили в этом проекте
+main: qwen
+aux: small            # Aux видит сырой вывод тулов, поэтому по умолчанию должен быть local
+profiles:
+  qwen:  { base_url: "http://127.0.0.1:11434/v1", model: "qwen3.5:9b", trust: local, window: 32768 }
+  small: { base_url: "http://127.0.0.1:11434/v1", model: "gemma4:12b", trust: local }
+  xai:   { base_url: "https://api.x.ai/v1", model: grok-4, trust: cloud, api_key_env: XAI_API_KEY }
+  nvidia: { base_url: "https://integrate.api.nvidia.com/v1", model: "<модель>", trust: cloud, api_key_env: NVIDIA_API_KEY }
+```
+Выбор: `--profile xai`, `--aux-profile small` (`--model` перекрывает модель профиля). Правила облака:
+по умолчанию запрещено; `cloud: allow` читается только из проектного файла; cloud-Aux требует `--allow-cloud-aux`;
+`trust: local` на публичном адресе отклоняется; голые `--base-url` на внешний хост считаются облаком;
+всё, что уходит в облако, проходит редакцию секретов; `--resume` сессии с local на cloud просит подтверждение
+(`--yes` в headless). Ключ берётся только из переменной окружения `api_key_env`.
+
 Скиллы: каталоги с `SKILL.md` (frontmatter `name`, `description`) в `./.kotaro/skills/`, `./.claude/skills/`, `~/.config/kotaro/skills/`, `~/.claude/skills/`.
 
 ## Песочница

@@ -1198,13 +1198,18 @@ name = "kotaro-cli"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "clap",
+ "futures",
  "kotaro-core",
  "kotaro-llm",
  "kotaro-memory",
  "kotaro-security",
  "kotaro-tools",
  "kotaro-tui",
+ "serde",
+ "serde_yaml_ng",
+ "tempfile",
  "tokio",
 ]
 

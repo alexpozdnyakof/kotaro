@@ -220,7 +220,7 @@ impl App {
             match record {
                 Record::User { text } => self.feed.push(Entry::User(text.clone())),
                 Record::Event(e) => self.apply_event(&e.kind),
-                Record::Meta { .. } | Record::History { .. } => {}
+                Record::Meta { .. } | Record::Provider { .. } | Record::History { .. } => {}
             }
         }
         self.close_streaming();

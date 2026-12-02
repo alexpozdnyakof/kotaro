@@ -20,6 +20,10 @@ pub enum Record {
         model: String,
         started_ms: u64,
     },
+    /// The model profile the session continues under, written when it changes on resume.
+    Provider {
+        label: String,
+    },
     User {
         text: String,
     },
@@ -105,6 +109,12 @@ impl SessionLog {
         let _ = f.write_all(line.as_bytes()).and_then(|_| f.flush());
     }
 
+    pub fn provider(&self, label: &str) {
+        self.append(&Record::Provider {
+            label: label.to_string(),
+        });
+    }
+
     pub fn user(&self, text: &str) {
         self.append(&Record::User {
             text: text.to_string(),
@@ -133,6 +143,15 @@ pub struct SessionInfo {
     /// The first thing the user asked, for the listing.
     pub title: String,
     pub turns: usize,
+}
+
+/// The model profile a session last ran under: the latest switch, else the one it started with.
+pub fn last_provider(records: &[Record]) -> Option<&str> {
+    records.iter().rev().find_map(|r| match r {
+        Record::Provider { label } => Some(label.as_str()),
+        Record::Meta { model, .. } => Some(model.as_str()),
+        _ => None,
+    })
 }
 
 /// Reads a session file. Unreadable lines (for example a half-written last line after a crash)
@@ -343,5 +362,23 @@ mod tests {
                 .contains("matches 2")
         );
         assert!(resolve(&dir.path().join("empty"), "latest").is_err());
+    }
+
+    #[test]
+    fn last_provider_is_the_latest_switch_or_the_starting_model() {
+        let meta = Record::Meta {
+            model: "local/q".into(),
+            started_ms: 1,
+        };
+        assert_eq!(last_provider(&[]), None);
+        assert_eq!(last_provider(std::slice::from_ref(&meta)), Some("local/q"));
+        let switched = [
+            meta,
+            Record::Provider {
+                label: "☁ xai/grok".into(),
+            },
+            Record::User { text: "x".into() },
+        ];
+        assert_eq!(last_provider(&switched), Some("☁ xai/grok"));
     }
 }

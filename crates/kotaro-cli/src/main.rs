@@ -94,7 +94,8 @@ enum Command {
     /// Run a task headlessly and print the result.
     Run {
         task: String,
-        /// Approve every action the policy would ask about. Deny rules and scope still apply.
+        /// Approve every action the policy would ask about, and confirm moving a recorded
+        /// session to a cloud model. Deny rules and scope still apply.
         #[arg(long)]
         yes: bool,
         /// Answer `ask_user` questions with the recommended options instead of failing them.
@@ -278,18 +279,77 @@ fn verify_journal_cmd() -> Result<()> {
 }
 
 /// Opens the session to record into: a fresh one, or the one being resumed.
+///
+/// Moving a session that only a local model has seen onto a cloud model sends its whole
+/// history out, so that needs a yes (`assume_yes`, or an answer at the terminal).
 fn open_session(
     dir: &std::path::Path,
     resume: Option<&str>,
-    model: &str,
+    plan: &providers::Plan,
+    assume_yes: bool,
 ) -> Result<(Arc<SessionLog>, Vec<Record>)> {
-    match resume {
-        Some(which) => {
-            let path = session::resolve(dir, which).map_err(anyhow::Error::msg)?;
-            let records = session::load(&path).context("cannot read the session")?;
-            Ok((Arc::new(SessionLog::reopen(&path)?), records))
-        }
-        None => Ok((Arc::new(SessionLog::create(dir, model)?), Vec::new())),
+    let label = plan.main.label();
+    let Some(which) = resume else {
+        return Ok((Arc::new(SessionLog::create(dir, &label)?), Vec::new()));
+    };
+    let path = session::resolve(dir, which).map_err(anyhow::Error::msg)?;
+    let records = session::load(&path).context("cannot read the session")?;
+    let before = session::last_provider(&records).unwrap_or_default();
+    if plan.main.is_cloud() && !before.starts_with(CLOUD_MARK) {
+        confirm(
+            &format!(
+                "This session so far ran on `{before}`. Resuming it on `{label}` sends its whole                  history to a cloud provider."
+            ),
+            assume_yes,
+        )?;
+    }
+    let log = Arc::new(SessionLog::reopen(&path)?);
+    if before != label {
+        log.provider(&label);
+    }
+    Ok((log, records))
+}
+
+const CLOUD_MARK: &str = "☁";
+
+/// Asks a yes/no question on the terminal. Without a terminal (or without a yes) it refuses.
+fn confirm(question: &str, assume_yes: bool) -> Result<()> {
+    use std::io::{BufRead, IsTerminal};
+    if assume_yes {
+        return Ok(());
+    }
+    anyhow::ensure!(
+        std::io::stdin().is_terminal(),
+        "{question} Refusing without a terminal; pass --yes to confirm."
+    );
+    eprint!("{question} Continue? [y/N] ");
+    let _ = std::io::stderr().flush();
+    let mut answer = String::new();
+    std::io::stdin().lock().read_line(&mut answer)?;
+    anyhow::ensure!(
+        matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes"),
+        "cancelled"
+    );
+    Ok(())
+}
+
+/// Notes in the journal which model this run talks to, so it is clear later what saw the data.
+fn journal_provider(gate: &Gate, plan: &providers::Plan) {
+    let Some(journal) = &gate.journal else { return };
+    let mut entries = vec![("main", &plan.main)];
+    if let Some(aux) = &plan.aux {
+        entries.push(("aux", aux));
+    }
+    for (role, p) in entries {
+        let _ = journal.append(kotaro_security::JournalRecord {
+            agent_id: "main".into(),
+            kind: "provider".into(),
+            tool: "llm".into(),
+            summary: format!("{role}: {} at {}", p.label(), p.base_url),
+            class: if p.is_cloud() { "cloud" } else { "local" }.into(),
+            decision: "allowed".into(),
+            ..Default::default()
+        });
     }
 }
 
@@ -366,6 +426,7 @@ async fn main() -> Result<()> {
             let (asker, questions) = kotaro_tui::question_channel();
             let (tools, gate, memory) =
                 secure_setup(Arc::new(approver), Arc::new(asker), &mut config).await?;
+            journal_provider(&gate, &plan);
             let agent = Agent::new(provider, tools, config, tx)
                 .with_gate(gate)
                 .with_memory(memory);
@@ -373,7 +434,7 @@ async fn main() -> Result<()> {
                 Some(aux) => agent.with_aux(aux),
                 None => agent,
             };
-            let (log, resume) = open_session(&sessions_dir, m.resume.as_deref(), &model)?;
+            let (log, resume) = open_session(&sessions_dir, m.resume.as_deref(), &plan, false)?;
             let tui = TuiConfig {
                 model,
                 context_window,
@@ -407,6 +468,7 @@ async fn main() -> Result<()> {
                 Arc::new(NoUser)
             };
             let (tools, gate, memory) = secure_setup(approver, asker, &mut config).await?;
+            journal_provider(&gate, &plan);
             let agent = Agent::new(provider, tools, config, tx)
                 .with_gate(gate)
                 .with_memory(memory);
@@ -414,7 +476,7 @@ async fn main() -> Result<()> {
                 Some(aux) => agent.with_aux(aux),
                 None => agent,
             };
-            let (log, resume) = open_session(&sessions_dir, m.resume.as_deref(), &model)?;
+            let (log, resume) = open_session(&sessions_dir, m.resume.as_deref(), &plan, yes)?;
             let mut history = session::last_history(&resume);
             log.user(&task);
             let printer_log = log.clone();
@@ -486,5 +548,45 @@ mod tests {
                 .command
                 .is_none()
         );
+    }
+
+    fn plan(name: &str, trust: providers::Trust) -> providers::Plan {
+        providers::Plan {
+            main: providers::Resolved {
+                name: name.into(),
+                base_url: "http://127.0.0.1:1/v1".into(),
+                model: "m".into(),
+                api_key: None,
+                trust,
+                window: None,
+            },
+            aux: None,
+        }
+    }
+
+    #[test]
+    fn resuming_a_local_session_on_a_cloud_model_needs_a_yes() {
+        let dir = tempfile::tempdir().unwrap();
+        let local = plan("qwen", providers::Trust::Local);
+        let (log, _) = open_session(dir.path(), None, &local, false).unwrap();
+        let id = log.id();
+        drop(log);
+
+        let cloud = plan("xai", providers::Trust::Cloud);
+        // The test has no terminal, so without --yes the move is refused.
+        let err = open_session(dir.path(), Some(&id), &cloud, false)
+            .err()
+            .unwrap();
+        assert!(err.to_string().contains("--yes"), "{err}");
+
+        let (log, records) = open_session(dir.path(), Some(&id), &cloud, true).unwrap();
+        assert_eq!(session::last_provider(&records), Some("qwen/m"));
+        drop(log);
+        let records = session::load(&session::resolve(dir.path(), &id).unwrap()).unwrap();
+        assert_eq!(session::last_provider(&records), Some("☁ xai/m"));
+
+        // Already on the cloud model: no question any more. Going back to local never asks.
+        assert!(open_session(dir.path(), Some(&id), &cloud, false).is_ok());
+        assert!(open_session(dir.path(), Some(&id), &local, false).is_ok());
     }
 }

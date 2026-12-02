@@ -51,6 +51,9 @@ pub struct ProvidersFile {
     pub main: Option<String>,
     #[serde(default)]
     pub aux: Option<String>,
+    /// Profile the sub-agents run on (default: the main one). The model cannot choose it.
+    #[serde(default)]
+    pub subagent: Option<String>,
     #[serde(default)]
     pub profiles: BTreeMap<String, Profile>,
 }
@@ -94,6 +97,7 @@ pub struct Request {
 pub struct Plan {
     pub main: Resolved,
     pub aux: Option<Resolved>,
+    pub sub: Option<Resolved>,
 }
 
 /// Loads `providers.yaml` from both layers. `cloud:` is only honoured in the project file.
@@ -118,6 +122,7 @@ pub fn load(global: Option<&Path>, project: Option<&Path>) -> Result<ProvidersFi
         merged.cloud = layer.cloud;
         merged.main = layer.main.or(merged.main);
         merged.aux = layer.aux.or(merged.aux);
+        merged.subagent = layer.subagent.or(merged.subagent);
         merged.profiles.extend(layer.profiles);
     }
     Ok(merged)
@@ -270,7 +275,19 @@ pub fn resolve(
             ));
         }
     }
-    Ok(Plan { main, aux })
+    // Sub-agents see raw tool output just like the main model, so the same opt-in applies.
+    let sub = file
+        .subagent
+        .as_ref()
+        .map(|name| lookup(file, name, env))
+        .transpose()?;
+    if let Some(sub) = &sub
+        && sub.is_cloud()
+        && !cloud_allowed
+    {
+        return Err(refusal(sub));
+    }
+    Ok(Plan { main, aux, sub })
 }
 
 fn refusal(p: &Resolved) -> String {
@@ -344,6 +361,18 @@ aux: small
         assert_eq!(plan.main.name, "qwen");
         assert_eq!(plan.main.window, Some(65536));
         assert_eq!(plan.aux.unwrap().name, "small");
+        assert!(plan.sub.is_none());
+    }
+
+    #[test]
+    fn a_cloud_subagent_profile_needs_the_project_opt_in() {
+        let with_sub = format!("subagent: xai\n{YAML}");
+        let err = resolve(&file(&with_sub), &Request::default(), &env).unwrap_err();
+        assert!(err.contains("cloud: allow"), "{err}");
+        let allowed = file(&format!("cloud: allow\n{with_sub}"));
+        let plan = resolve(&allowed, &Request::default(), &env).unwrap();
+        assert_eq!(plan.sub.unwrap().name, "xai");
+        assert_eq!(plan.main.name, "qwen");
     }
 
     #[test]

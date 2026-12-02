@@ -1,5 +1,5 @@
 use kotaro_core::session::Record;
-use kotaro_core::{ApprovalRequest, EventKind};
+use kotaro_core::{AgentEvent, ApprovalRequest, EventKind};
 use kotaro_memory::PlanTask;
 use kotaro_tools::ask::Question;
 
@@ -88,6 +88,35 @@ impl App {
             sent: Vec::new(),
             sent_pos: None,
             draft: String::new(),
+        }
+    }
+
+    /// Applies an event from any agent. The main agent drives the feed; a sub-agent only
+    /// leaves a one-line trace per tool call, so its streaming text, plan view and
+    /// `Finished` cannot disturb the main conversation.
+    pub fn apply_agent_event(&mut self, event: &AgentEvent) {
+        if event.agent_id == "main" {
+            return self.apply_event(&event.kind);
+        }
+        let id = &event.agent_id;
+        match &event.kind {
+            EventKind::ToolCall {
+                name, arguments, ..
+            } => {
+                let args: String = arguments.chars().take(80).collect();
+                self.close_streaming();
+                self.feed
+                    .push(Entry::Notice(format!("↳ {id}: {name} {args}")));
+            }
+            EventKind::ToolResult {
+                name,
+                is_error: true,
+                ..
+            } => self
+                .feed
+                .push(Entry::Notice(format!("↳ {id}: {name} failed"))),
+            EventKind::InjectionFlagged { .. } => self.apply_event(&event.kind),
+            _ => {}
         }
     }
 
@@ -219,7 +248,7 @@ impl App {
         for record in records {
             match record {
                 Record::User { text } => self.feed.push(Entry::User(text.clone())),
-                Record::Event(e) => self.apply_event(&e.kind),
+                Record::Event(e) => self.apply_agent_event(e),
                 Record::Meta { .. } | Record::Provider { .. } | Record::History { .. } => {}
             }
         }
@@ -633,7 +662,6 @@ mod tests {
 
     #[test]
     fn replay_rebuilds_the_feed_from_a_recorded_session() {
-        use kotaro_core::AgentEvent;
         let ev = |kind| {
             Record::Event(AgentEvent {
                 agent_id: "main".into(),
@@ -680,5 +708,43 @@ mod tests {
             Some(&Entry::Notice("session resumed".into()))
         );
         assert!(!a.running);
+    }
+
+    #[test]
+    fn sub_agent_events_leave_a_trace_without_disturbing_the_main_feed() {
+        let ev = |agent: &str, kind| AgentEvent {
+            agent_id: agent.into(),
+            task_id: "t".into(),
+            kind,
+        };
+        let mut app = App::new("m".into(), 1000);
+        app.begin_turn("go".into());
+        app.apply_agent_event(&ev("main", EventKind::AssistantDelta("Working".into())));
+        for kind in [
+            EventKind::AssistantDelta("sub text".into()),
+            EventKind::ToolCall {
+                call_id: "c".into(),
+                name: "read_file".into(),
+                arguments: "{}".into(),
+            },
+            EventKind::ContextStats { used_tokens: 999 },
+            EventKind::Finished { steps: 3 },
+        ] {
+            app.apply_agent_event(&ev("sub-1", kind));
+        }
+        app.apply_agent_event(&ev("main", EventKind::AssistantDelta(" on it".into())));
+
+        assert!(matches!(&app.feed[1], Entry::Assistant { text, .. } if text == "Working"));
+        assert!(
+            matches!(&app.feed[2], Entry::Notice(n) if n.starts_with("↳ sub-1: read_file")),
+            "{:?}",
+            app.feed
+        );
+        assert!(
+            !app.feed
+                .iter()
+                .any(|e| matches!(e, Entry::Assistant { text, .. } if text.contains("sub text")))
+        );
+        assert_ne!(app.used_tokens, 999);
     }
 }

@@ -7,6 +7,7 @@ use std::sync::Arc;
 use anyhow::{Context, Result};
 use clap::{Args, Parser, Subcommand};
 use kotaro_core::session::{self, Record, SessionLog};
+use kotaro_core::subagent::SpawnAgent;
 use kotaro_core::{Agent, AgentConfig, AllowAll, Approver, DenyAll, EventKind, Gate};
 use kotaro_llm::{OpenAiCompat, OpenAiConfig};
 use kotaro_memory::Memory;
@@ -123,6 +124,26 @@ fn build_provider(p: &providers::Resolved) -> Arc<dyn kotaro_llm::LlmProvider> {
     } else {
         client
     }
+}
+
+/// Adds `spawn_agent`. It must see the tools registered so far, so call it last. Children use
+/// the sub-agent profile if one is configured, else the main model.
+fn install_subagents(
+    tools: &mut Registry,
+    provider: Arc<dyn kotaro_llm::LlmProvider>,
+    config: &AgentConfig,
+    events: &tokio::sync::mpsc::UnboundedSender<kotaro_core::AgentEvent>,
+    gate: &Gate,
+    memory: &Arc<Memory>,
+    aux: Option<&Arc<dyn kotaro_llm::LlmProvider>>,
+) {
+    let mut spawn = SpawnAgent::new(provider, tools, config.clone(), events.clone())
+        .with_gate(gate.clone())
+        .with_memory(memory.clone());
+    if let Some(aux) = aux {
+        spawn = spawn.with_aux(aux.clone());
+    }
+    tools.register(spawn);
 }
 
 fn global_config_dir() -> Option<PathBuf> {
@@ -340,6 +361,9 @@ fn journal_provider(gate: &Gate, plan: &providers::Plan) {
     if let Some(aux) = &plan.aux {
         entries.push(("aux", aux));
     }
+    if let Some(sub) = &plan.sub {
+        entries.push(("subagent", sub));
+    }
     for (role, p) in entries {
         let _ = journal.append(kotaro_security::JournalRecord {
             agent_id: "main".into(),
@@ -398,7 +422,15 @@ async fn main() -> Result<()> {
     let provider = build_provider(&plan.main);
     let (tx, mut rx) = unbounded_channel();
     let aux = plan.aux.as_ref().map(build_provider);
-    if plan.main.is_cloud() || plan.aux.as_ref().is_some_and(|a| a.is_cloud()) {
+    let sub_provider = plan
+        .sub
+        .as_ref()
+        .map_or_else(|| provider.clone(), build_provider);
+    let any_cloud = [Some(&plan.main), plan.aux.as_ref(), plan.sub.as_ref()]
+        .into_iter()
+        .flatten()
+        .any(|p| p.is_cloud());
+    if any_cloud {
         eprintln!("kotaro: cloud model in use ({model}); outgoing text is redacted for secrets");
     }
     let artifacts = std::env::current_dir()
@@ -424,9 +456,18 @@ async fn main() -> Result<()> {
         None => {
             let (approver, approvals) = kotaro_tui::approval_channel();
             let (asker, questions) = kotaro_tui::question_channel();
-            let (tools, gate, memory) =
+            let (mut tools, gate, memory) =
                 secure_setup(Arc::new(approver), Arc::new(asker), &mut config).await?;
             journal_provider(&gate, &plan);
+            install_subagents(
+                &mut tools,
+                sub_provider.clone(),
+                &config,
+                &tx,
+                &gate,
+                &memory,
+                aux.as_ref(),
+            );
             let agent = Agent::new(provider, tools, config, tx)
                 .with_gate(gate)
                 .with_memory(memory);
@@ -467,8 +508,17 @@ async fn main() -> Result<()> {
             } else {
                 Arc::new(NoUser)
             };
-            let (tools, gate, memory) = secure_setup(approver, asker, &mut config).await?;
+            let (mut tools, gate, memory) = secure_setup(approver, asker, &mut config).await?;
             journal_provider(&gate, &plan);
+            install_subagents(
+                &mut tools,
+                sub_provider.clone(),
+                &config,
+                &tx,
+                &gate,
+                &memory,
+                aux.as_ref(),
+            );
             let agent = Agent::new(provider, tools, config, tx)
                 .with_gate(gate)
                 .with_memory(memory);
@@ -483,6 +533,13 @@ async fn main() -> Result<()> {
             let printer = tokio::spawn(async move {
                 while let Some(event) = rx.recv().await {
                     printer_log.event(&event);
+                    if event.agent_id != "main" {
+                        // Sub-agents only leave a trace on stderr; their text is not the answer.
+                        if let EventKind::ToolCall { name, .. } = &event.kind {
+                            eprintln!("[{}] {name}", event.agent_id);
+                        }
+                        continue;
+                    }
                     match event.kind {
                         EventKind::AssistantDelta(t) => {
                             // Ignore write errors: a closed pipe (`| head`) is not a failure.
@@ -561,6 +618,7 @@ mod tests {
                 window: None,
             },
             aux: None,
+            sub: None,
         }
     }
 

@@ -191,7 +191,7 @@ async fn event_loop(
                 if let Some(log) = &log {
                     log.event(&e);
                 }
-                app.apply_event(&e.kind);
+                app.apply_agent_event(&e);
             }
             Some(result) = done_rx.recv() => {
                 turn = None;
@@ -215,7 +215,7 @@ fn drain_events(
         if let Some(log) = log {
             log.event(&e);
         }
-        app.apply_event(&e.kind);
+        app.apply_agent_event(&e);
     }
 }
 

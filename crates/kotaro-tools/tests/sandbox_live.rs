@@ -115,6 +115,36 @@ async fn the_sandbox_enforces_isolation() {
         Ok("200"),
         "in-scope host must work: {allowed:?}"
     );
+
+    // SOCKS5 with a real client. `ALL_PROXY` is socks5h://, so curl hands the name to the proxy.
+    let socks_allowed = sh(
+        &tool,
+        "curl -sS -m 30 --noproxy '' -x \"$ALL_PROXY\" -o /dev/null -w '%{http_code}' https://example.com",
+    )
+    .await;
+    assert_eq!(
+        socks_allowed.as_deref(),
+        Ok("200"),
+        "in-scope host over SOCKS5: {socks_allowed:?}"
+    );
+    let socks_denied = sh(
+        &tool,
+        "curl -sS -m 15 -x \"$ALL_PROXY\" -o /dev/null https://evil.org",
+    )
+    .await;
+    assert!(
+        socks_denied.is_err(),
+        "out-of-scope host over SOCKS5 must be refused: {socks_denied:?}"
+    );
+    let socks_metadata = sh(
+        &tool,
+        "curl -sS -m 8 -x \"$ALL_PROXY\" -o /dev/null http://169.254.169.254/",
+    )
+    .await;
+    assert!(
+        socks_metadata.is_err(),
+        "cloud metadata over SOCKS5 must be refused: {socks_metadata:?}"
+    );
 }
 
 #[tokio::test]

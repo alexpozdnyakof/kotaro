@@ -10,7 +10,7 @@ pub mod toolcall;
 mod types;
 
 pub use error::LlmError;
-pub use openai::{OpenAiCompat, OpenAiConfig};
+pub use openai::{OpenAiCompat, OpenAiConfig, RetryPolicy};
 pub use provider::{EventStream, LlmProvider};
 pub use replay::ReplayProvider;
 pub use types::{

@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use async_trait::async_trait;
 use futures::StreamExt;
 use serde_json::{Value, json};
@@ -12,18 +14,52 @@ pub struct OpenAiConfig {
     pub api_key: Option<String>,
 }
 
-/// Client for any OpenAI-compatible server (llama-server, Ollama, llama-swap).
+/// How often a request is repeated after a transient failure (429, 5xx, connection errors).
+#[derive(Debug, Clone, Copy)]
+pub struct RetryPolicy {
+    pub max_retries: u32,
+    /// Wait before the first retry; doubles each time. A `Retry-After` header wins.
+    pub base_delay: Duration,
+    /// Upper bound for any single wait.
+    pub max_delay: Duration,
+}
+
+impl Default for RetryPolicy {
+    fn default() -> Self {
+        Self {
+            max_retries: 3,
+            base_delay: Duration::from_secs(1),
+            max_delay: Duration::from_secs(30),
+        }
+    }
+}
+
+/// Client for any OpenAI-compatible server (llama-server, Ollama, llama-swap, hosted APIs).
 pub struct OpenAiCompat {
     config: OpenAiConfig,
     http: reqwest::Client,
+    retry: RetryPolicy,
 }
 
 impl OpenAiCompat {
     pub fn new(config: OpenAiConfig) -> Self {
+        // No total timeout: a streamed answer can legitimately run for minutes. A silent
+        // connection is cut by `read_timeout`, which also covers a slow prompt evaluation.
+        let http = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(15))
+            .read_timeout(Duration::from_secs(600))
+            .build()
+            .unwrap_or_default();
         Self {
             config,
-            http: reqwest::Client::new(),
+            http,
+            retry: RetryPolicy::default(),
         }
+    }
+
+    pub fn with_retry(mut self, retry: RetryPolicy) -> Self {
+        self.retry = retry;
+        self
     }
 
     fn body(&self, req: &ChatRequest) -> Value {
@@ -133,6 +169,23 @@ pub(crate) fn parse_chunk(data: &str) -> Result<ParsedChunk, LlmError> {
     Ok(out)
 }
 
+fn is_transient(status: u16) -> bool {
+    matches!(status, 429 | 500 | 502 | 503 | 504)
+}
+
+/// The server's own idea of how long to wait, from a `Retry-After` header in seconds.
+fn retry_after(response: &reqwest::Response) -> Option<Duration> {
+    let secs = response
+        .headers()
+        .get(reqwest::header::RETRY_AFTER)?
+        .to_str()
+        .ok()?
+        .trim()
+        .parse::<u64>()
+        .ok()?;
+    Some(Duration::from_secs(secs))
+}
+
 #[async_trait]
 impl LlmProvider for OpenAiCompat {
     async fn stream_chat(&self, req: ChatRequest) -> Result<EventStream, LlmError> {
@@ -140,14 +193,37 @@ impl LlmProvider for OpenAiCompat {
             "{}/chat/completions",
             self.config.base_url.trim_end_matches('/')
         );
-        let mut request = self.http.post(url).json(&self.body(&req));
-        if let Some(key) = &self.config.api_key {
-            request = request.bearer_auth(key);
-        }
-        let response = request.send().await?;
+        let body = self.body(&req);
+        let mut attempt = 0;
+        let response = loop {
+            let mut request = self.http.post(&url).json(&body);
+            if let Some(key) = &self.config.api_key {
+                request = request.bearer_auth(key);
+            }
+            let outcome = request.send().await;
+            let wait = match &outcome {
+                Ok(r) if is_transient(r.status().as_u16()) => Some(retry_after(r)),
+                Err(e) if e.is_connect() || e.is_timeout() => Some(None),
+                _ => None,
+            };
+            match wait {
+                Some(server_hint) if attempt < self.retry.max_retries => {
+                    let backoff = self.retry.base_delay * 2u32.saturating_pow(attempt);
+                    let delay = server_hint.unwrap_or(backoff).min(self.retry.max_delay);
+                    attempt += 1;
+                    tokio::time::sleep(delay).await;
+                }
+                _ => break outcome?,
+            }
+        };
         let status = response.status();
         if !status.is_success() {
             let body = response.text().await.unwrap_or_default();
+            let body = if matches!(status.as_u16(), 401 | 403) {
+                format!("authentication failed, check the API key: {body}")
+            } else {
+                body
+            };
             return Err(LlmError::Status {
                 status: status.as_u16(),
                 body,

@@ -35,6 +35,15 @@ impl Default for ContextConfig {
     }
 }
 
+impl ContextConfig {
+    /// Largest tool output kept in the history as is. A model may issue several calls in one
+    /// step, and compaction cannot cut inside such a batch, so a single output is also held to
+    /// an eighth of the window. That matters for small windows; at 32k the fixed limit applies.
+    pub(crate) fn tool_limit(&self) -> u64 {
+        self.tool_output_tokens.min(self.window / 8)
+    }
+}
+
 const EXCERPT_CHARS: usize = 600;
 
 /// Asks a model for a plain-text answer.
@@ -88,13 +97,14 @@ pub(crate) async fn shrink_output(
     tool: &str,
     output: &str,
 ) -> String {
+    let limit = cfg.tool_limit();
     let size = tokens::estimate_tokens(output);
-    if size <= cfg.tool_output_tokens {
+    if size <= limit {
         return output.to_string();
     }
     let Some(dir) = &cfg.artifacts_dir else {
         // No place to keep the full text, so keep both ends and say what was dropped.
-        let budget = (cfg.tool_output_tokens * tokens::BYTES_PER_TOKEN) as usize;
+        let budget = (limit * tokens::BYTES_PER_TOKEN) as usize;
         return truncate_middle(output, budget);
     };
 
@@ -107,7 +117,7 @@ pub(crate) async fn shrink_output(
         .and_then(|_| std::fs::write(&path, output))
         .is_ok();
     if !stored {
-        let budget = (cfg.tool_output_tokens * tokens::BYTES_PER_TOKEN) as usize;
+        let budget = (limit * tokens::BYTES_PER_TOKEN) as usize;
         return truncate_middle(output, budget);
     }
 
@@ -263,6 +273,17 @@ mod tests {
     async fn small_output_passes_through_untouched() {
         let cfg = ContextConfig::default();
         assert_eq!(shrink_output(&cfg, None, "c1", "run", "tiny").await, "tiny");
+    }
+
+    #[test]
+    fn a_small_window_lowers_the_per_output_limit() {
+        let cfg = |window| ContextConfig {
+            window,
+            ..Default::default()
+        };
+        assert_eq!(cfg(32_768).tool_limit(), 3_000);
+        assert_eq!(cfg(262_144).tool_limit(), 3_000);
+        assert_eq!(cfg(4_000).tool_limit(), 500);
     }
 
     #[tokio::test]

@@ -97,6 +97,12 @@ impl Gate {
                 "denied",
             ),
             Decision::Ask { reason } => {
+                // Say which sub-agent is asking, so the user knows who wants to act.
+                let reason = if ctx.agent_id == "main" {
+                    reason
+                } else {
+                    format!("[{}] {reason}", ctx.agent_id)
+                };
                 let approved = self
                     .approver
                     .approve(ApprovalRequest {

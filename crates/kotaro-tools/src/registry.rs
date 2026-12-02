@@ -49,6 +49,22 @@ impl Registry {
         self.tools.get(name).cloned()
     }
 
+    /// A registry holding only the tools for which `keep` returns true.
+    pub fn filtered(&self, keep: impl Fn(&str) -> bool) -> Registry {
+        Registry {
+            tools: self
+                .tools
+                .iter()
+                .filter(|(name, _)| keep(name))
+                .map(|(name, tool)| (name.clone(), tool.clone()))
+                .collect(),
+        }
+    }
+
+    pub fn names(&self) -> Vec<String> {
+        self.tools.keys().cloned().collect()
+    }
+
     pub fn specs(&self) -> Vec<ToolSpec> {
         self.tools.values().map(|t| t.spec()).collect()
     }

@@ -16,6 +16,28 @@ use serde_json::{Value, json};
 
 use crate::{Registry, Tool, ToolError};
 
+/// Replaces `${NAME}` with the value of that environment variable, so that tokens can stay out
+/// of config files. An unset variable is an error rather than an empty string.
+pub fn expand_env(text: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<String, String> {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(start) = rest.find("${") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 2..];
+        let end = after
+            .find('}')
+            .ok_or_else(|| format!("unterminated `${{` in `{text}`"))?;
+        let name = &after[..end];
+        let value = env(name)
+            .filter(|v| !v.is_empty())
+            .ok_or_else(|| format!("environment variable {name} is not set"))?;
+        out.push_str(&value);
+        rest = &after[end + 1..];
+    }
+    out.push_str(rest);
+    Ok(out)
+}
+
 #[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ServerConfig {
@@ -91,20 +113,32 @@ impl McpServers {
             let timeout = Duration::from_secs(cfg.timeout_secs.unwrap_or(30));
             let client = match (&cfg.url, cfg.command.is_empty()) {
                 (Some(url), _) => {
-                    let headers: Vec<_> = cfg
+                    let headers: Result<Vec<_>, String> = cfg
                         .headers
                         .iter()
-                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .map(|(k, v)| Ok((k.clone(), expand_env(v, &|n| std::env::var(n).ok())?)))
                         .collect();
-                    McpClient::connect_http(url, &headers, timeout).await
+                    match headers {
+                        Ok(headers) => McpClient::connect_http(url, &headers, timeout).await,
+                        Err(e) => {
+                            problems.push(format!("mcp server `{name}`: {e}"));
+                            continue;
+                        }
+                    }
                 }
                 (None, false) => {
-                    let env: Vec<_> = cfg
+                    let env: Result<Vec<_>, String> = cfg
                         .env
                         .iter()
-                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .map(|(k, v)| Ok((k.clone(), expand_env(v, &|n| std::env::var(n).ok())?)))
                         .collect();
-                    McpClient::connect_stdio(&cfg.command, &env, timeout).await
+                    match env {
+                        Ok(env) => McpClient::connect_stdio(&cfg.command, &env, timeout).await,
+                        Err(e) => {
+                            problems.push(format!("mcp server `{name}`: {e}"));
+                            continue;
+                        }
+                    }
                 }
                 (None, true) => {
                     problems.push(format!(
@@ -287,6 +321,22 @@ impl Tool for McpCall {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn env_references_are_expanded_and_unset_ones_are_errors() {
+        let env = |n: &str| (n == "TOKEN").then(|| "s3cret".to_string());
+        assert_eq!(expand_env("plain", &env).unwrap(), "plain");
+        assert_eq!(
+            expand_env("Bearer ${TOKEN}!", &env).unwrap(),
+            "Bearer s3cret!"
+        );
+        assert!(
+            expand_env("${NOPE}", &env)
+                .unwrap_err()
+                .contains("NOPE is not set")
+        );
+        assert!(expand_env("${TOKEN", &env).is_err());
+    }
+
     use kotaro_security::{Decision, PermissionsFile, Policy};
 
     use super::*;

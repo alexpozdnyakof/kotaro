@@ -57,6 +57,7 @@ exclude: [admin.example.com]
 servers:
   threat-intel:
     command: [python3, /path/to/server.py]   # stdio; либо url: https://... (HTTP)
+    # для HTTP-серверов: headers: { X-Api-Token: "${MY_TOKEN}" }  (${VAR} берётся из окружения, секрет не лежит в файле)
     class: read                              # класс всех тулов сервера (по умолчанию active)
     tools: { submit_report: active }         # исключения по тулам
 ```

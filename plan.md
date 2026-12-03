@@ -19,7 +19,7 @@
 ## 3. Хвосты вех 4, 5, 6, 3b
 - [~] 3.1 Замер компактинга: на малой модели (окно 3500) код-слово пережило компактинги, бесполезные теперь пропускаются (3 вместо 6, каждый сжимает на 20–40%). Открыто: замер на целевой Qwen
 - [x] 3.2 Образ песочницы с Foundry и Slither (`docker/sandbox.Dockerfile`): forge 1.5.1, solc 0.8.20/24/28 через svm (у solc-select нет arm64), slither 0.11.6; проверено в контейнере read-only, без сети, без capabilities
-- [ ] 3.3 Настоящий `threat-intel` через `mcp.yaml` вместо mock-сервера
+- [x] 3.3 Настоящий `threat-intel` через `mcp.yaml` (HTTP, токен через `${KOTARO_THREAT_INTEL_TOKEN}`): get_stats вернул реальные данные; nvd и osv тоже подключаются
 - [x] 3.4 SOCKS5 с настоящим клиентом из контейнера (curl `-x socks5h://`: in-scope 200, evil.org и metadata отказ), входит в `sandbox_live`
 - [ ] 3.5 Проверка на OrbStack
 

@@ -270,20 +270,35 @@ impl Agent {
                 self.emit(EventKind::Finished { steps: step });
                 return Ok(text);
             }
-            for call in calls {
-                let (output, is_error, from_tool) = self.execute(&call).await;
-                self.emit(EventKind::ToolResult {
-                    call_id: call.id.clone(),
-                    name: call.name.clone(),
-                    output: output.clone(),
-                    is_error,
-                });
-                let for_history = self.history_output(&call, &output, from_tool).await;
-                history.push(Message::tool_result(call.id, for_history));
-                self.announce_plan();
+            let mut calls = calls.into_iter().peekable();
+            while let Some(first) = calls.next() {
+                // Neighbouring calls of a concurrent tool (sub-agents) run side by side; the
+                // results still reach the history in the order the model asked for them.
+                let mut batch = vec![first];
+                if self.is_concurrent(&batch[0]) {
+                    while calls.peek().is_some_and(|c| self.is_concurrent(c)) {
+                        batch.extend(calls.next());
+                    }
+                }
+                let results = futures::future::join_all(batch.iter().map(|c| self.execute(c))).await;
+                for (call, (output, is_error, from_tool)) in batch.into_iter().zip(results) {
+                    self.emit(EventKind::ToolResult {
+                        call_id: call.id.clone(),
+                        name: call.name.clone(),
+                        output: output.clone(),
+                        is_error,
+                    });
+                    let for_history = self.history_output(&call, &output, from_tool).await;
+                    history.push(Message::tool_result(call.id, for_history));
+                    self.announce_plan();
+                }
             }
         }
         Err(AgentError::MaxSteps(self.config.max_steps))
+    }
+
+    fn is_concurrent(&self, call: &ToolCall) -> bool {
+        self.tools.get(&call.name).is_some_and(|t| t.concurrent())
     }
 
     /// Failures become tool results so the model can see them and retry.
@@ -554,6 +569,144 @@ mod tests {
         assert_eq!(sent[0].role, Role::System);
         assert_eq!(history[0].role, Role::User);
         drop(tool);
+    }
+
+    mod concurrency {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::{Duration, Instant};
+
+        use async_trait::async_trait;
+        use kotaro_llm::ToolSpec;
+        use kotaro_security::{Class, PermissionsFile, Policy};
+        use kotaro_tools::{Tool, ToolError};
+
+        use crate::gate::{ApprovalRequest, Approver};
+
+        use super::*;
+
+        /// Sleeps, and records how many calls overlapped.
+        #[derive(Clone)]
+        struct Slow {
+            name: &'static str,
+            concurrent: bool,
+            now: Arc<AtomicUsize>,
+            peak: Arc<AtomicUsize>,
+        }
+
+        impl Slow {
+            fn new(name: &'static str, concurrent: bool) -> Self {
+                Self {
+                    name,
+                    concurrent,
+                    now: Arc::default(),
+                    peak: Arc::default(),
+                }
+            }
+        }
+
+        #[async_trait]
+        impl Tool for Slow {
+            fn spec(&self) -> ToolSpec {
+                ToolSpec {
+                    name: self.name.into(),
+                    description: String::new(),
+                    parameters: json!({"type": "object"}),
+                }
+            }
+            fn untrusted(&self) -> bool {
+                false
+            }
+            fn concurrent(&self) -> bool {
+                self.concurrent
+            }
+            async fn call(&self, args: serde_json::Value) -> Result<String, ToolError> {
+                let n = self.now.fetch_add(1, Ordering::SeqCst) + 1;
+                self.peak.fetch_max(n, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                self.now.fetch_sub(1, Ordering::SeqCst);
+                Ok(format!("done {}", args["n"]))
+            }
+        }
+
+        async fn run_pair(tool: Slow) -> (Vec<Message>, Duration) {
+            let mut registry = Registry::new();
+            registry.register(tool);
+            let provider = Arc::new(ReplayProvider::new([
+                calls(vec![
+                    call("c1", "slow", r#"{"n":1}"#),
+                    call("c2", "slow", r#"{"n":2}"#),
+                ]),
+                text("ok"),
+            ]));
+            let (tx, _rx) = unbounded_channel();
+            let agent = Agent::new(provider, registry, AgentConfig::default(), tx);
+            let mut history = Vec::new();
+            let started = Instant::now();
+            agent.run(&mut history, "go").await.unwrap();
+            (history, started.elapsed())
+        }
+
+        #[tokio::test]
+        async fn calls_of_a_concurrent_tool_overlap_and_keep_their_order() {
+            let tool = Slow::new("slow", true);
+            let (history, took) = run_pair(tool.clone()).await;
+            assert_eq!(tool.peak.load(Ordering::SeqCst), 2);
+            assert!(took < Duration::from_millis(290), "ran one after the other: {took:?}");
+            let results: Vec<_> = history
+                .iter()
+                .filter(|m| m.role == Role::Tool)
+                .map(|m| m.content.as_str())
+                .collect();
+            assert_eq!(results, ["done 1", "done 2"]);
+        }
+
+        #[tokio::test]
+        async fn other_tools_still_run_one_at_a_time() {
+            let tool = Slow::new("slow", false);
+            let (_, took) = run_pair(tool.clone()).await;
+            assert_eq!(tool.peak.load(Ordering::SeqCst), 1);
+            assert!(took >= Duration::from_millis(300));
+        }
+
+        /// Counts how many questions are open at once.
+        struct Overlap(AtomicUsize, AtomicUsize);
+
+        #[async_trait]
+        impl Approver for Overlap {
+            async fn approve(&self, _: ApprovalRequest) -> bool {
+                let n = self.0.fetch_add(1, Ordering::SeqCst) + 1;
+                self.1.fetch_max(n, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                self.0.fetch_sub(1, Ordering::SeqCst);
+                true
+            }
+        }
+
+        #[tokio::test]
+        async fn the_user_is_asked_one_question_at_a_time() {
+            let approver = Arc::new(Overlap(AtomicUsize::new(0), AtomicUsize::new(0)));
+            let gate = Gate::new(
+                Arc::new(Policy::new(PermissionsFile::default(), None)),
+                approver.clone(),
+            );
+            let assessment = kotaro_security::Assessment::new(Class::Active, "x");
+            let asks = (0..4).map(|i| {
+                let gate = gate.clone();
+                let assessment = assessment.clone();
+                async move {
+                    let id = format!("c{i}");
+                    let ctx = crate::gate::CallContext {
+                        agent_id: "sub-1",
+                        task_id: "",
+                        call_id: &id,
+                        tool: "t",
+                    };
+                    gate.check(&ctx, &assessment, false).await
+                }
+            });
+            futures::future::join_all(asks).await;
+            assert_eq!(approver.1.load(Ordering::SeqCst), 1);
+        }
     }
 
     mod gated {

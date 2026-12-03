@@ -1218,6 +1218,7 @@ name = "kotaro-core"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "futures",
  "kotaro-llm",
  "kotaro-memory",
  "kotaro-security",

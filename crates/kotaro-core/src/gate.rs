@@ -46,6 +46,8 @@ pub struct Gate {
     pub policy: Arc<Policy>,
     pub approver: Arc<dyn Approver>,
     pub journal: Option<Arc<Journal>>,
+    /// Questions to the user go one at a time, even when sub-agents run side by side.
+    approvals: Arc<tokio::sync::Mutex<()>>,
 }
 
 /// What the gate decided about one call.
@@ -60,6 +62,7 @@ impl Gate {
             policy,
             approver,
             journal: None,
+            approvals: Arc::default(),
         }
     }
 
@@ -103,6 +106,7 @@ impl Gate {
                 } else {
                     format!("[{}] {reason}", ctx.agent_id)
                 };
+                let _one_at_a_time = self.approvals.lock().await;
                 let approved = self
                     .approver
                     .approve(ApprovalRequest {

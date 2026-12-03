@@ -28,6 +28,11 @@ pub trait Tool: Send + Sync {
         Assessment::new(Class::Active, format!("{} {}", self.spec().name, args))
     }
 
+    /// True when several calls of this tool in one model turn may run at the same time.
+    fn concurrent(&self) -> bool {
+        false
+    }
+
     async fn call(&self, args: Value) -> Result<String, ToolError>;
 }
 

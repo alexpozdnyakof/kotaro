@@ -17,6 +17,7 @@ use kotaro_memory::Memory;
 use kotaro_security::{Assessment, Class};
 use kotaro_tools::{Registry, Tool, ToolError};
 use serde_json::{Value, json};
+use tokio::sync::Semaphore;
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::{Agent, AgentConfig, AgentError, AgentEvent, Gate};
@@ -35,6 +36,7 @@ const EXCLUDED: [&str; 5] = [
 const DEFAULT_STEPS: usize = 12;
 const MAX_STEPS: usize = 25;
 const DEFAULT_MAX_SPAWNS: usize = 16;
+const DEFAULT_PARALLEL: usize = 3;
 
 const ROLE: &str = "# Sub-agent role\n\
 You are a sub-agent of kotaro, working on one delegated task. The same permissions, scope and \
@@ -54,6 +56,7 @@ pub struct SpawnAgent {
     events: UnboundedSender<AgentEvent>,
     spawned: AtomicUsize,
     max_spawns: usize,
+    running: Arc<Semaphore>,
 }
 
 impl SpawnAgent {
@@ -75,6 +78,7 @@ impl SpawnAgent {
             events,
             spawned: AtomicUsize::new(0),
             max_spawns: DEFAULT_MAX_SPAWNS,
+            running: Arc::new(Semaphore::new(DEFAULT_PARALLEL)),
         }
     }
 
@@ -96,6 +100,12 @@ impl SpawnAgent {
     /// How many children one session may start in total.
     pub fn with_max_spawns(mut self, max: usize) -> Self {
         self.max_spawns = max;
+        self
+    }
+
+    /// How many children may work at the same time (the rest wait for a free slot).
+    pub fn with_max_parallel(mut self, max: usize) -> Self {
+        self.running = Arc::new(Semaphore::new(max.max(1)));
         self
     }
 
@@ -124,7 +134,8 @@ impl Tool for SpawnAgent {
                 detail (reading a large codebase, triaging scan output, checking one hypothesis). \
                 The sub-agent starts with no memory of this conversation, so put everything it \
                 needs into `task`. It has your tools except asking the user and editing the plan, \
-                and the same permissions apply."
+                and the same permissions apply. Independent tasks can be started together: several \
+                spawn_agent calls in one reply run side by side."
                 .into(),
             parameters: json!({
                 "type": "object",
@@ -153,6 +164,10 @@ impl Tool for SpawnAgent {
         let task = args["task"].as_str().unwrap_or("");
         let short: String = task.chars().take(80).collect();
         Assessment::new(Class::Read, format!("spawn sub-agent: {short}"))
+    }
+
+    fn concurrent(&self) -> bool {
+        true
     }
 
     async fn call(&self, args: Value) -> Result<String, ToolError> {
@@ -199,6 +214,7 @@ impl Tool for SpawnAgent {
             agent = agent.with_aux(aux.clone());
         }
 
+        let _slot = self.running.acquire().await;
         let mut history = Vec::new();
         match agent.run(&mut history, &task).await {
             Ok(report) if report.trim().is_empty() => Ok(format!("{id} finished without a report")),

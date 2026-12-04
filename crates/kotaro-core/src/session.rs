@@ -202,9 +202,10 @@ pub fn list(dir: &Path) -> Vec<SessionInfo> {
                 .collect();
             Some(SessionInfo {
                 id: path.file_stem()?.to_string_lossy().into_owned(),
+                // One line: a multi-line first message must not break the listing.
                 title: users
                     .first()
-                    .map(|t| t.chars().take(60).collect())
+                    .map(|t| t.lines().next().unwrap_or("").chars().take(60).collect())
                     .unwrap_or_default(),
                 turns: users.len(),
                 path,
@@ -380,5 +381,13 @@ mod tests {
             Record::User { text: "x".into() },
         ];
         assert_eq!(last_provider(&switched), Some("☁ xai/grok"));
+    }
+
+    #[test]
+    fn the_title_of_a_multi_line_first_message_is_its_first_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = SessionLog::create(dir.path(), "m").unwrap();
+        log.user("first line\nsecond line");
+        assert_eq!(list(dir.path())[0].title, "first line");
     }
 }

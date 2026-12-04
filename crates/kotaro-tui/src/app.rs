@@ -4,6 +4,7 @@ use kotaro_memory::PlanTask;
 use kotaro_tools::ask::Question;
 
 use crate::ask::{AskOutcome, AskState};
+use crate::commands;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 const PAGE: usize = 10;
@@ -67,6 +68,8 @@ pub struct App {
     sent: Vec<String>,
     sent_pos: Option<usize>,
     draft: String,
+    sessions_dir: Option<std::path::PathBuf>,
+    session_id: String,
 }
 
 impl App {
@@ -88,7 +91,15 @@ impl App {
             sent: Vec::new(),
             sent_pos: None,
             draft: String::new(),
+            sessions_dir: None,
+            session_id: String::new(),
         }
+    }
+
+    /// Tells `/sessions` where to look and which session is the current one.
+    pub fn set_sessions(&mut self, dir: Option<std::path::PathBuf>, current: String) {
+        self.sessions_dir = dir;
+        self.session_id = current;
     }
 
     /// Applies an event from any agent. The main agent drives the feed; a sub-agent only
@@ -392,8 +403,28 @@ impl App {
         self.input.clear();
         self.cursor = 0;
         self.sent_pos = None;
+        if let Some(command) = commands::parse(&text) {
+            self.feed.push(Entry::User(text));
+            self.scroll_back = 0;
+            let output = self.run_command(command);
+            self.feed.push(Entry::Notice(output));
+            return None;
+        }
         self.begin_turn(text.clone());
         Some(Action::Submit(text))
+    }
+
+    fn run_command(&self, command: commands::Parsed) -> String {
+        match command {
+            commands::Parsed::Help => commands::help(),
+            commands::Parsed::Unknown(name) => commands::unknown(&name),
+            commands::Parsed::Sessions => match &self.sessions_dir {
+                Some(dir) => {
+                    commands::sessions_listing(&kotaro_core::session::list(dir), &self.session_id)
+                }
+                None => "sessions are not recorded in this run".into(),
+            },
+        }
     }
 
     fn history_prev(&mut self) {
@@ -464,6 +495,47 @@ mod tests {
         assert!(a.running);
         assert!(a.input.is_empty());
         assert_eq!(a.feed, vec![Entry::User("hi".into())]);
+    }
+
+    #[test]
+    fn a_slash_command_is_answered_locally_without_starting_a_turn() {
+        let mut a = app();
+        type_text(&mut a, "/help");
+        let action = press(&mut a, KeyCode::Enter);
+        assert_eq!(action, None);
+        assert!(!a.running);
+        assert_eq!(a.feed[0], Entry::User("/help".into()));
+        assert!(matches!(&a.feed[1], Entry::Notice(t) if t.contains("/sessions")));
+
+        type_text(&mut a, "/nope");
+        assert_eq!(press(&mut a, KeyCode::Enter), None);
+        assert!(matches!(a.feed.last(), Some(Entry::Notice(t)) if t.contains("unknown command /nope")));
+    }
+
+    #[test]
+    fn sessions_command_lists_the_project_sessions() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = kotaro_core::session::SessionLog::create(dir.path(), "qwen").unwrap();
+        log.user("first question");
+        let mut a = app();
+        a.set_sessions(Some(dir.path().to_path_buf()), log.id());
+        type_text(&mut a, "/sessions");
+        press(&mut a, KeyCode::Enter);
+        let Some(Entry::Notice(text)) = a.feed.last() else {
+            panic!("no listing: {:?}", a.feed)
+        };
+        assert!(text.contains(&log.id()) && text.contains("first question"), "{text}");
+        assert!(text.contains(&format!("* {}", log.id())), "{text}");
+    }
+
+    #[test]
+    fn a_path_is_sent_to_the_model_not_run_as_a_command() {
+        let mut a = app();
+        type_text(&mut a, "/etc/hosts looks odd");
+        assert_eq!(
+            press(&mut a, KeyCode::Enter),
+            Some(Action::Submit("/etc/hosts looks odd".into()))
+        );
     }
 
     #[test]

@@ -347,10 +347,10 @@ pub(crate) fn feed_lines(app: &App, width: usize) -> Vec<Line<'static>> {
                 }
             }
             Entry::Notice(text) => {
-                out.push(Line::styled(
-                    format!("· {text}"),
-                    Style::new().dim().italic(),
-                ));
+                for (i, line) in text.lines().enumerate() {
+                    let line = if i == 0 { format!("· {line}") } else { format!("  {line}") };
+                    out.push(Line::styled(line, Style::new().dim().italic()));
+                }
             }
         }
         out.push(Line::raw(""));

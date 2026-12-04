@@ -41,6 +41,9 @@ impl Approver for AllowAll {
     }
 }
 
+/// The id under which commands typed by the user (`!cmd`) pass the gate.
+pub const USER: &str = "user";
+
 #[derive(Clone)]
 pub struct Gate {
     pub policy: Arc<Policy>,
@@ -98,6 +101,14 @@ impl Gate {
                     ),
                 },
                 "denied",
+            ),
+            // A command the user typed themselves: deny rules and scope still hold, but nobody
+            // needs to ask them whether they meant it.
+            Decision::Ask { .. } if ctx.agent_id == USER => (
+                Verdict::Run {
+                    decision: "approved",
+                },
+                "approved",
             ),
             Decision::Ask { reason } => {
                 // Say which sub-agent is asking, so the user knows who wants to act.

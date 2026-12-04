@@ -1319,6 +1319,7 @@ dependencies = [
  "kotaro-security",
  "kotaro-tools",
  "ratatui",
+ "tempfile",
  "textwrap",
  "tokio",
  "unicode-width",

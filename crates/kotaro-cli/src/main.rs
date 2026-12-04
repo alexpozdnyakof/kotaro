@@ -480,6 +480,7 @@ async fn main() -> Result<()> {
                 model,
                 context_window,
                 session: Some(log),
+                sessions_dir: Some(sessions_dir.clone()),
                 resume,
             };
             kotaro_tui::run(

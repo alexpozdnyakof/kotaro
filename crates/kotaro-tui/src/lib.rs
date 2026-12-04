@@ -3,6 +3,7 @@
 
 mod app;
 mod ask;
+mod commands;
 mod ui;
 
 use std::io;
@@ -30,6 +31,8 @@ pub struct TuiConfig {
     pub context_window: u64,
     /// Where this session is recorded.
     pub session: Option<Arc<SessionLog>>,
+    /// Where this project's sessions live, for `/sessions`.
+    pub sessions_dir: Option<std::path::PathBuf>,
     /// Records of a session being resumed; shown in the feed and used as the history.
     pub resume: Vec<Record>,
 }
@@ -120,6 +123,10 @@ async fn event_loop(
     let mut reply: Option<oneshot::Sender<bool>> = None;
     let mut answer_reply: Option<oneshot::Sender<Option<Vec<String>>>> = None;
     let mut app = App::new(config.model, config.context_window);
+    app.set_sessions(
+        config.sessions_dir,
+        config.session.as_ref().map(|s| s.id()).unwrap_or_default(),
+    );
     let log = config.session;
     let history = Arc::new(Mutex::new(Vec::<Message>::new()));
     if !config.resume.is_empty() {
@@ -241,11 +248,12 @@ fn spawn_turn(
     let (agent, history, done) = (agent.clone(), history.clone(), done.clone());
     tokio::spawn(async move {
         let mut history = history.lock().await;
-        let result = agent
-            .run(&mut history, &text)
-            .await
-            .map(|_| ())
-            .map_err(|e| e.to_string());
+        // `!command` runs a shell command for the user and does not call the model.
+        let result = match text.strip_prefix('!') {
+            Some(command) => agent.run_shell(&mut history, command).await,
+            None => agent.run(&mut history, &text).await.map(|_| ()),
+        }
+        .map_err(|e| e.to_string());
         let _ = done.send(result);
     })
 }

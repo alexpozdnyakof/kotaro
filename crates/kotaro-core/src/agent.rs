@@ -11,7 +11,7 @@ use kotaro_tools::Registry;
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::context::{self, ContextConfig};
-use crate::gate::{CallContext, Gate, Verdict};
+use crate::gate::{CallContext, Gate, USER, Verdict};
 use crate::{AgentEvent, EventKind};
 
 /// Upper bound for the project-state block added to the system prompt (about 1k tokens).
@@ -47,6 +47,8 @@ pub enum AgentError {
     Llm(#[from] LlmError),
     #[error("agent did not finish within {0} steps")]
     MaxSteps(usize),
+    #[error("{0}")]
+    Usage(String),
 }
 
 pub struct Agent {
@@ -61,6 +63,8 @@ pub struct Agent {
     scanner: InjectionScanner,
     /// Set when the last tool output looked like an injection; the next call needs approval.
     tainted: AtomicBool,
+    /// Numbers the commands the user typed with `!`.
+    shell_calls: AtomicU64,
     /// Prompt size at the last compaction that did not pay off. Trying again before the prompt
     /// has grown costs a model call for the same useless result.
     compact_floor: AtomicU64,
@@ -84,6 +88,7 @@ impl Agent {
             aux: None,
             scanner: InjectionScanner::default(),
             tainted: AtomicBool::new(false),
+            shell_calls: AtomicU64::new(0),
             compact_floor: AtomicU64::new(0),
         }
     }
@@ -280,7 +285,7 @@ impl Agent {
                         batch.extend(calls.next());
                     }
                 }
-                let results = futures::future::join_all(batch.iter().map(|c| self.execute(c))).await;
+                let results = futures::future::join_all(batch.iter().map(|c| self.execute(c, &self.config.agent_id))).await;
                 for (call, (output, is_error, from_tool)) in batch.into_iter().zip(results) {
                     self.emit(EventKind::ToolResult {
                         call_id: call.id.clone(),
@@ -297,6 +302,42 @@ impl Agent {
         Err(AgentError::MaxSteps(self.config.max_steps))
     }
 
+    /// Runs a shell command the user typed (`!cmd`) without asking the model. It goes through
+    /// the `run` tool, so the sandbox, deny rules, scope and the journal apply, but the user
+    /// is not asked to confirm what they just typed. The output is added to the history as a
+    /// user message (wrapped and scanned like any other tool output) so the model can use it.
+    pub async fn run_shell(
+        &self,
+        history: &mut Vec<Message>,
+        command: &str,
+    ) -> Result<(), AgentError> {
+        let command = command.trim();
+        if command.is_empty() {
+            return Err(AgentError::Usage("usage: !<command>".into()));
+        }
+        if self.tools.get("run").is_none() {
+            return Err(AgentError::Usage("this agent has no shell tool".into()));
+        }
+        let n = self.shell_calls.fetch_add(1, Ordering::SeqCst) + 1;
+        let call = ToolCall {
+            id: format!("user-{n}"),
+            name: "run".into(),
+            arguments: serde_json::json!({ "command": command }).to_string(),
+        };
+        let (output, is_error, from_tool) = self.execute(&call, USER).await;
+        self.emit(EventKind::ToolResult {
+            call_id: call.id.clone(),
+            name: call.name.clone(),
+            output: output.clone(),
+            is_error,
+        });
+        let shown = self.history_output(&call, &output, from_tool).await;
+        history.push(Message::user(format!(
+            "I ran `{command}` myself. Its output:\n{shown}"
+        )));
+        Ok(())
+    }
+
     fn is_concurrent(&self, call: &ToolCall) -> bool {
         self.tools.get(&call.name).is_some_and(|t| t.concurrent())
     }
@@ -304,7 +345,7 @@ impl Agent {
     /// Failures become tool results so the model can see them and retry.
     /// Returns (output, is_error, produced_by_the_tool). Only real tool output is untrusted;
     /// our own refusals and error messages are not.
-    async fn execute(&self, call: &ToolCall) -> (String, bool, bool) {
+    async fn execute(&self, call: &ToolCall, agent_id: &str) -> (String, bool, bool) {
         self.emit(EventKind::ToolCall {
             call_id: call.id.clone(),
             name: call.name.clone(),
@@ -325,7 +366,7 @@ impl Agent {
         };
         let assessment = tool.assess(&args);
         let ctx = CallContext {
-            agent_id: &self.config.agent_id,
+            agent_id,
             task_id: &self.config.task_id,
             call_id: &call.id,
             tool: &call.name,
@@ -771,6 +812,84 @@ mod tests {
                 ("c1", "t")
             );
             assert_eq!(seen[0].class, Class::Active);
+        }
+
+        /// A `run` tool that refuses one command the way a deny rule would.
+        #[derive(Clone)]
+        struct Shell(Arc<Mutex<Vec<String>>>);
+
+        #[async_trait]
+        impl kotaro_tools::Tool for Shell {
+            fn spec(&self) -> kotaro_llm::ToolSpec {
+                kotaro_llm::ToolSpec {
+                    name: "run".into(),
+                    description: String::new(),
+                    parameters: json!({"type": "object"}),
+                }
+            }
+            fn assess(&self, args: &serde_json::Value) -> kotaro_security::Assessment {
+                let cmd = args["command"].as_str().unwrap_or("");
+                let mut a = kotaro_security::Assessment::new(Class::Active, cmd);
+                if cmd.contains("--insecure") {
+                    a.denied = Some("matches deny rule".into());
+                }
+                a
+            }
+            async fn call(&self, args: serde_json::Value) -> Result<String, kotaro_tools::ToolError> {
+                let cmd = args["command"].as_str().unwrap_or("").to_string();
+                self.0.lock().unwrap().push(cmd.clone());
+                Ok(format!("ran {cmd}"))
+            }
+        }
+
+        async fn bang(command: &str) -> (Result<(), AgentError>, Vec<Message>, Shell, Vec<EventKind>) {
+            let tool = Shell(Arc::default());
+            let mut registry = Registry::new();
+            registry.register(tool.clone());
+            let (tx, mut rx) = unbounded_channel();
+            // DenyAll: anything the policy would ask about is refused, so a command that runs
+            // proves the user was not asked.
+            let agent = Agent::new(
+                Arc::new(ReplayProvider::new([])),
+                registry,
+                AgentConfig::default(),
+                tx,
+            )
+            .with_gate(gate(Arc::new(DenyAll)));
+            let mut history = Vec::new();
+            let result = agent.run_shell(&mut history, command).await;
+            let mut events = Vec::new();
+            while let Ok(e) = rx.try_recv() {
+                events.push(e.kind);
+            }
+            (result, history, tool, events)
+        }
+
+        #[tokio::test]
+        async fn a_command_the_user_typed_runs_without_asking_and_reaches_the_history() {
+            let (result, history, tool, events) = bang("  nmap example.com ").await;
+            result.unwrap();
+            assert_eq!(*tool.0.lock().unwrap(), ["nmap example.com"]);
+            assert_eq!(history.len(), 1);
+            assert_eq!(history[0].role, Role::User);
+            assert!(history[0].content.contains("I ran `nmap example.com` myself"));
+            assert!(history[0].content.contains("ran nmap example.com"));
+            assert!(events.iter().any(|e| matches!(e, EventKind::ToolResult { is_error: false, .. })));
+        }
+
+        #[tokio::test]
+        async fn deny_rules_still_stop_a_command_the_user_typed() {
+            let (result, history, tool, _) = bang("curl https://example.com --insecure").await;
+            result.unwrap();
+            assert!(tool.0.lock().unwrap().is_empty());
+            assert!(history[0].content.contains("denied by policy"), "{}", history[0].content);
+        }
+
+        #[tokio::test]
+        async fn an_empty_bang_is_a_usage_error() {
+            let (result, history, tool, _) = bang("  ").await;
+            assert!(matches!(result, Err(AgentError::Usage(_))));
+            assert!(history.is_empty() && tool.0.lock().unwrap().is_empty());
         }
 
         #[tokio::test]
